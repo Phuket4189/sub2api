@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -1271,9 +1272,11 @@ func (h *AccountHandler) Delete(c *gin.Context) {
 
 // TestAccountRequest represents the request body for testing an account
 type TestAccountRequest struct {
-	ModelID string `json:"model_id"`
-	Prompt  string `json:"prompt"`
-	Mode    string `json:"mode"`
+	ModelID             string `json:"model_id"`
+	Prompt              string `json:"prompt"`
+	Mode                string `json:"mode"`
+	NumericProbeCount   int    `json:"numeric_probe_count"`
+	NumericProbeVariant []int  `json:"numeric_probe_variant"`
 	// Optional media for Grok (and future) real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
 	ImageDataURL string `json:"image_data_url"`
@@ -1305,7 +1308,19 @@ func (h *AccountHandler) Test(c *gin.Context) {
 
 	var req TestAccountRequest
 	// Allow empty body, model_id is optional
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		response.BadRequest(c, "Invalid test request")
+		return
+	}
+
+	if req.Mode == service.AccountTestModeNumericProbe {
+		if req.Prompt != "" || req.ImageDataURL != "" || req.AudioDataURL != "" {
+			response.BadRequest(c, "Numeric probes accept only a model, count and template indices")
+			return
+		}
+		_ = h.accountTestService.TestNumericProbe(c, accountID, req.ModelID, req.NumericProbeCount, req.NumericProbeVariant)
+		return
+	}
 
 	opts := service.AccountTestOptions{
 		ImageDataURL: req.ImageDataURL,

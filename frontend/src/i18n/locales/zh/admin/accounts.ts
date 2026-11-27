@@ -1766,6 +1766,23 @@ export default {
       reAuthorizedSuccess: '账号重新授权成功',
       // Test Modal
       testAccountConnection: '测试账号连接',
+      numericProbe: {
+        title: '智商检测 · 探针检测',
+        method: '测试方式',
+        connection: '连接测试',
+        consent: '我同意使用账号 {account} 的模型 {model} 发起 3 次可能计费的调用。',
+        start: '开始探针检测',
+        progress: '正在检测第 {round} / 3 轮',
+        cancelled: '检测已取消。已发送的请求可能计费。',
+        noModels: '此账号没有可用的文本模型。',
+        invalid: '模型输出格式、数字个数或范围与本轮要求不符，检测已停止。',
+        incomplete: '响应流提前结束，检测已停止。',
+        httpError: '请求失败（HTTP {status}），检测已停止。',
+        matched: '指纹匹配：{model}',
+        unknown: '未匹配到已知模型',
+        scores: '最接近的已知模型概率 {known}，未知模型概率 {unknown}。',
+        interpretation: '结果衡量数字输出与参考指纹的相似度，无法验证模型身份或推理能力。'
+      },
       errorPrefix: '错误：{message}',
       imagePreviewAlt: '测试图片 {index}',
       imageLightboxAlt: '图片预览',

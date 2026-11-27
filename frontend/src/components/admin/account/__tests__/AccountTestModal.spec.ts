@@ -68,7 +68,7 @@ function mountModal(account: Record<string, unknown> = {
   platform: 'gemini',
   type: 'apikey',
   status: 'active'
-}) {
+}, extraStubs = {}) {
   return mount(AccountTestModal, {
     props: {
       show: false,
@@ -83,7 +83,8 @@ function mountModal(account: Record<string, unknown> = {
           emits: ['update:modelValue'],
           template: '<textarea class="textarea-stub" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />'
         },
-        Icon: true
+        Icon: true,
+        ...extraStubs
       }
     }
   })
@@ -117,6 +118,24 @@ describe('AccountTestModal', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('opens the fingerprint method without dispatching a test and cancels it when the modal closes', async () => {
+    const cancel = vi.fn()
+    const wrapper = mountModal({
+      id: 21, name: 'API account', platform: 'anthropic', type: 'apikey', status: 'active'
+    }, {
+      AccountNumericProbe: { template: '<div class="probe-panel" />', methods: { cancel } }
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    const button = (key: string) => wrapper.findAll('button').find(item => item.text() === key)
+    await button('admin.accounts.numericProbe.title')!.trigger('click')
+    expect(wrapper.find('.probe-panel').exists()).toBe(true)
+    expect(button('admin.accounts.startTest')).toBeUndefined()
+    await button('common.close')!.trigger('click')
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(global.fetch).not.toHaveBeenCalled()
   })
 
   it('gemini 图片模型测试会携带提示词并渲染图片预览', async () => {

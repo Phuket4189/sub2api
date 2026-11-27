@@ -41,6 +41,30 @@
         </span>
       </div>
 
+      <div v-if="canUseNumericProbe" class="flex flex-wrap gap-2" role="group" :aria-label="t('admin.accounts.numericProbe.method')">
+        <button
+          v-for="method in ['connection', 'probe'] as const"
+          :key="method"
+          type="button"
+          class="btn btn-sm"
+          :class="testMethod === method ? 'btn-primary' : 'btn-secondary'"
+          :aria-pressed="testMethod === method"
+          :disabled="status === 'connecting' || probeRunning"
+          @click="testMethod = method"
+        >
+          {{ t(method === 'probe' ? 'admin.accounts.numericProbe.title' : 'admin.accounts.numericProbe.connection') }}
+        </button>
+      </div>
+      <AccountNumericProbe
+        v-if="show && canUseNumericProbe && testMethod === 'probe' && account"
+        :key="account.id"
+        ref="probePanel"
+        :account="account"
+        :models="availableModels"
+        :loading="loadingModels"
+        @running="probeRunning = $event"
+      />
+      <template v-if="!canUseNumericProbe || testMethod === 'connection'">
       <!-- Grok: mode first, then optional model / mode params -->
       <div v-if="isGrokAccount" class="space-y-1.5">
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -316,6 +340,7 @@
           {{ testModeSummary }}
         </span>
       </div>
+      </template>
     </div>
 
     <template #footer>
@@ -327,6 +352,7 @@
           {{ t('common.close') }}
         </button>
         <button
+          v-if="!canUseNumericProbe || testMethod === 'connection'"
           @click="startTest"
           :disabled="!canStartTest"
           :class="[
@@ -368,6 +394,7 @@
 import { computed, ref, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import AccountNumericProbe from './AccountNumericProbe.vue'
 import Select from '@/components/common/Select.vue'
 import TextArea from '@/components/common/TextArea.vue'
 import { Icon } from '@/components/icons'
@@ -400,6 +427,17 @@ const emit = defineEmits<{
 }>()
 
 const terminalRef = ref<HTMLElement | null>(null)
+const testMethod = ref<'connection' | 'probe'>('connection')
+const probePanel = ref<InstanceType<typeof AccountNumericProbe> | null>(null)
+const probeRunning = ref(false)
+const canUseNumericProbe = computed(() => {
+  const account = props.account
+  if (!account || account.parent_account_id != null || account.extra?.synthetic_ui_test === true) return false
+  if (account.platform === 'anthropic') return account.type === 'apikey'
+  return account.platform === 'openai' && (account.type === 'apikey' || (
+    account.type === 'oauth' && String(account.credentials?.auth_mode ?? '').trim().toLowerCase() !== 'agentidentity'
+  ))
+})
 const status = ref<'idle' | 'connecting' | 'success' | 'error'>('idle')
 const outputLines = ref<OutputLine[]>([])
 const streamingContent = ref('')
@@ -734,9 +772,11 @@ const pickDefaultModelForMode = () => {
 }
 
 watch(
-  () => props.show,
-  async (newVal) => {
+  [() => props.show, () => props.account?.id],
+  async ([newVal]) => {
     if (newVal && props.account) {
+      testMethod.value = 'connection'
+      probeRunning.value = false
       testPrompt.value = ''
       testMode.value = 'default'
       grokTestMode.value = 'text'
@@ -762,17 +802,19 @@ watch(grokTestMode, () => {
 
 const loadAvailableModels = async () => {
   if (!props.account) return
-
+  const account = props.account
   loadingModels.value = true
+  availableModels.value = []
   selectedModelId.value = '' // Reset selection before loading
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    if (!props.show || props.account?.id !== account.id) return
+    availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
@@ -781,12 +823,13 @@ const loadAvailableModels = async () => {
       }
     }
   } catch (error) {
+    if (!props.show || props.account?.id !== account.id) return
     console.error('Failed to load available models:', error)
     // Fallback to empty list
     availableModels.value = []
     selectedModelId.value = ''
   } finally {
-    loadingModels.value = false
+    if (props.account?.id === account.id) loadingModels.value = false
   }
 }
 
@@ -802,6 +845,7 @@ const resetState = () => {
 }
 
 const handleClose = () => {
+  probePanel.value?.cancel()
   abortStream()
   emit('close')
 }

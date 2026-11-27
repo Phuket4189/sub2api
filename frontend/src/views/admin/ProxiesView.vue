@@ -73,6 +73,9 @@
               <Icon name="trash" size="md" class="mr-2" />
               {{ t('admin.proxies.batchDeleteAction') }}
             </button>
+            <button @click="openQuickImport" class="btn btn-secondary">
+              {{ t('admin.proxies.quickIpImport') }}
+            </button>
             <button @click="showImportData = true" class="btn btn-secondary">
               {{ t('admin.proxies.dataImport') }}
             </button>
@@ -1261,6 +1264,11 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   sortState.sort_order = order
   pagination.page = 1
   loadProxies()
+}
+
+const openQuickImport = () => {
+  createMode.value = 'batch'
+  showCreateModal.value = true
 }
 
 const closeCreateModal = () => {

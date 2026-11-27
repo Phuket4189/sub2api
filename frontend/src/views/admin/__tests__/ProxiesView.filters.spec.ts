@@ -20,6 +20,10 @@ const mountView = () => shallowMount(ProxiesView, {
   global: {
     stubs: {
       AppLayout: { template: '<div><slot /></div>' },
+      BaseDialog: {
+        props: ['show'],
+        template: '<section v-if="show"><slot /></section>'
+      },
       TablePageLayout: {
         template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
       },
@@ -53,6 +57,15 @@ beforeEach(() => {
 })
 
 afterEach(() => wrapper?.unmount())
+
+it('opens the batch URL form directly from the quick IP import button', async () => {
+  wrapper = mountView()
+  await flushPromises()
+  const shortcut = wrapper.findAll('button').find(button => button.text() === 'admin.proxies.quickIpImport')
+  expect(shortcut).toBeDefined()
+  await shortcut!.trigger('click')
+  expect(wrapper.get('textarea[placeholder="admin.proxies.batchInputPlaceholder"]').isVisible()).toBe(true)
+})
 
 describe('proxy list filter pagination', () => {
   it.each([

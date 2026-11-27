@@ -1666,6 +1666,23 @@ export default {
       reAuthorizedSuccess: 'Account re-authorized successfully',
       // Test Modal
       testAccountConnection: 'Test Account Connection',
+      numericProbe: {
+        title: 'Model intelligence · Fingerprint probe',
+        method: 'Test method',
+        connection: 'Connection test',
+        consent: 'I authorize 3 potentially billable calls to {model} using account {account}.',
+        start: 'Start fingerprint probe',
+        progress: 'Running sample {round} of 3',
+        cancelled: 'Probe cancelled. Requests already sent may be billed.',
+        noModels: 'This account has no available text models.',
+        invalid: 'The output format, integer count or range did not match the sample. The probe stopped.',
+        incomplete: 'The response stream ended early. The probe stopped.',
+        httpError: 'The request failed (HTTP {status}). The probe stopped.',
+        matched: 'Fingerprint match: {model}',
+        unknown: 'No known model matched',
+        scores: 'Closest known model probability {known}. Unknown model probability {unknown}.',
+        interpretation: 'This measures similarity to reference number patterns. It cannot verify model identity or reasoning ability.'
+      },
       errorPrefix: 'Error: {message}',
       imagePreviewAlt: 'Test image {index}',
       imageLightboxAlt: 'Image preview',
