@@ -2,6 +2,17 @@
 export default {
   channelMonitorV2: {
     title: 'Channel Monitor',
+    cards: {
+      details: 'Detailed data', overview: 'Group overview', passive: 'V2 passive traffic · cache rate and availability',
+      availability: 'Availability', multiplier: 'Group rate {value}x', windows: 'Last 18 intervals',
+      refresh: 'Refresh in {seconds}s', candyTitle: 'Reasoning quality', disabled: 'Checks disabled',
+      noChecks: 'An administrator can enable reasoning checks for this group in Channel Monitor.',
+      addCheck: 'Add group check', historyLimit: 'Recent checks to display', interval: 'Interval (minutes)', effort: 'Reasoning effort', enableCheck: 'Enable check',
+      cadence: 'Every {minutes} min · last 24h · latest {limit} checks',
+      legend: '21 green · other answers amber · failed red · unchecked gray',
+      state: { healthy: 'Healthy', warning: 'Warning', critical: 'Critical', unknown: 'Insufficient samples' },
+      verdict: { correct: 'Healthy', incorrect: 'Incorrect answer', error: 'Check failed', unknown: 'Unchecked', stale: 'Stale' },
+    },
     updating: 'Updating data',
     updatedTo: 'Updated to {time}',
     partialCoverage: 'Partial historical coverage',

@@ -2,15 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import ProxiesView from '../ProxiesView.vue'
 
-const { listProxies, getAllWithCount } = vi.hoisted(() => ({
+const { listProxies, getAllWithCount, batchCreate } = vi.hoisted(() => ({
   listProxies: vi.fn(),
-  getAllWithCount: vi.fn()
+  getAllWithCount: vi.fn(),
+  batchCreate: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
-  adminAPI: { proxies: { list: listProxies, getAllWithCount } }
+  adminAPI: { proxies: { list: listProxies, getAllWithCount, batchCreate } }
 }))
-vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn() }) }))
+vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn() }) }))
 vi.mock('vue-i18n', async () => ({
   ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'),
   useI18n: () => ({ t: (key: string) => key })
@@ -22,7 +23,7 @@ const mountView = () => shallowMount(ProxiesView, {
       AppLayout: { template: '<div><slot /></div>' },
       BaseDialog: {
         props: ['show'],
-        template: '<section v-if="show"><slot /></section>'
+        template: '<section v-if="show"><slot /><slot name="footer" /></section>'
       },
       TablePageLayout: {
         template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
@@ -58,13 +59,21 @@ beforeEach(() => {
 
 afterEach(() => wrapper?.unmount())
 
-it('opens the batch URL form directly from the quick IP import button', async () => {
+it('adds proxies from the quick add tab using the currently selected default protocol', async () => {
   wrapper = mountView()
   await flushPromises()
-  const shortcut = wrapper.findAll('button').find(button => button.text() === 'admin.proxies.quickIpImport')
-  expect(shortcut).toBeDefined()
-  await shortcut!.trigger('click')
-  expect(wrapper.get('textarea[placeholder="admin.proxies.batchInputPlaceholder"]').isVisible()).toBe(true)
+  const button = (key: string) => wrapper.findAll('button').find(item => item.text() === 'admin.proxies.' + key)!
+  await button('createProxy').trigger('click')
+  await button('batchAdd').trigger('click')
+  await wrapper.get('textarea').setValue('proxy.test:1080:user:pass\nhttps://explicit.test:443')
+  await wrapper.get('select[aria-labelledby="proxy-batch-protocol-label"]').setValue('socks5')
+  batchCreate.mockResolvedValue({ created: 2, skipped: 0 })
+  await button('importProxies').trigger('click')
+  await flushPromises()
+  expect(batchCreate).toHaveBeenCalledWith([
+    { protocol: 'socks5', host: 'proxy.test', port: 1080, username: 'user', password: 'pass' },
+    { protocol: 'https', host: 'explicit.test', port: 443, username: '', password: '' }
+  ])
 })
 
 describe('proxy list filter pagination', () => {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"time"
 
@@ -20,6 +21,23 @@ const (
 )
 
 var textChallengeModelID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,199}$`)
+
+func (s *AccountTestService) ValidateCandyAccount(ctx context.Context, id int64, model string) error {
+	if !textChallengeModelID.MatchString(model) {
+		return errors.New("select a text model")
+	}
+	account, err := s.accountRepo.GetByID(ctx, id)
+	if err != nil || account == nil || account.IsShadow() || account.IsSyntheticUITest() || account.IsCredentialShadow() || account.IsOpenAIAgentIdentity() {
+		return errors.New("account unavailable")
+	}
+	if account.IsOpenAI() && (account.Type == AccountTypeOAuth || account.Type == AccountTypeAPIKey) && !isOpenAIImageModel(account.GetMappedModel(model)) {
+		return nil
+	}
+	if account.Platform == PlatformAnthropic && account.Type == AccountTypeAPIKey {
+		return nil
+	}
+	return errors.New("select a supported text account and model")
+}
 
 func (s *AccountTestService) TestIntelligence(c *gin.Context, accountID int64, modelID, challenge string) error {
 	setSSEHeaders(c)

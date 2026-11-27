@@ -1,5 +1,6 @@
 <template>
   <section class="space-y-4">
+    <template v-if="!embedded">
     <label class="block space-y-1.5">
       <span class="input-label">{{ t('admin.accounts.selectTestModel') }}</span>
       <Select v-model="model" :options="modelOptions" :disabled="running || loading" />
@@ -17,6 +18,7 @@
     <p v-if="model" class="text-sm text-gray-600 dark:text-gray-300">{{ t(prefix + 'call', { account: account.name, model }) }}</p>
     <button v-if="running" type="button" class="btn btn-secondary" @click="cancel">{{ t('common.cancel') }}</button>
     <button v-else type="button" class="btn btn-primary" :disabled="loading || !model" @click="run">{{ t(prefix + 'start') }}</button>
+    </template>
     <p v-if="running" class="text-sm text-gray-500" role="status">{{ t('common.loading') }}</p>
     <p v-if="failure" class="text-sm text-red-600 dark:text-red-400" role="alert">{{ failure }}</p>
     <p v-else-if="cancelled" class="text-sm text-gray-500" role="status">{{ t('admin.accounts.numericProbe.cancelled') }}</p>
@@ -38,12 +40,12 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Select from '@/components/common/Select.vue'
-import { buildApiUrl } from '@/api/client'
+import { apiClient, buildApiUrl } from '@/api/client'
 import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
-import type { Account, ClaudeModel } from '@/types'
+import type { Account, ClaudeModel, ScheduledTestResult } from '@/types'
 import { intelligencePreview } from '@/utils/intelligencePreview'
 
-const props = defineProps<{ account: Account; models: ClaudeModel[]; loading: boolean }>()
+const props = defineProps<{ account: Account; models: ClaudeModel[]; loading: boolean; embedded?: boolean }>()
 const emit = defineEmits<{ running: [value: boolean] }>()
 const { t } = useI18n()
 const prefix = 'admin.accounts.testModal.intelligence.'
@@ -67,7 +69,13 @@ function cancel() {
   cancelled.value = true
   emit('running', false)
 }
-defineExpose({ cancel })
+function runQuestion(kind: 'candy' | 'pelican', modelID: string) {
+  if (!props.models.some(option => option.id === modelID)) return
+  challenge.value = kind
+  model.value = modelID
+  return run()
+}
+defineExpose({ cancel, runQuestion })
 onBeforeUnmount(cancel)
 watch(() => props.models, (options) => {
   if (!options.some(({ id }) => id === model.value)) model.value = options[0]?.id || ''
@@ -131,6 +139,15 @@ async function run() {
   complete.value = false
   emit('running', true)
   try {
+    if (props.embedded && challenge.value === 'candy') {
+      const { data } = await apiClient.post<ScheduledTestResult>(`/admin/accounts/${props.account.id}/candy-runs`,
+        { model_id: model.value }, { signal:controller.signal, timeout:185000 })
+      if (active !== controller) return
+      reply.value = data.response_text
+      if (data.status !== 'success' && data.error_message !== 'answer_mismatch') throw new Error(data.error_message || t('admin.accounts.testFailed'))
+      complete.value = true
+      return
+    }
     const response = await fetch(buildApiUrl(`/admin/accounts/${props.account.id}/test`), {
       method: 'POST',
       headers: {

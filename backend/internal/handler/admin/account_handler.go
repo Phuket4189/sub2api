@@ -2828,6 +2828,29 @@ func (h *AccountHandler) SetSchedulable(c *gin.Context) {
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
 
+func (h *AccountHandler) RunStateProbe(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	var request struct {
+		ModelID string `json:"model_id" binding:"required"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 2048))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || request.ModelID == "" || decoder.Decode(&struct{}{}) != io.EOF {
+		response.BadRequest(c, "Supply a model_id only")
+		return
+	}
+	result, err := h.accountTestService.RunAccountStateProbe(c.Request.Context(), accountID, request.ModelID)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	response.Success(c, result)
+}
+
 // GetAvailableModels handles getting available models for an account
 // GET /api/v1/admin/accounts/:id/models
 func (h *AccountHandler) GetAvailableModels(c *gin.Context) {

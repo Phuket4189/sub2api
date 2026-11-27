@@ -1,7 +1,7 @@
 <template>
   <BaseDialog
     :show="show"
-    :title="t('admin.scheduledTests.title')"
+    :title="t(kind === 'candy' ? 'admin.accounts.testModal.suite.candySchedule' : 'admin.scheduledTests.title')"
     width="wide"
     @close="emit('close')"
   >
@@ -96,7 +96,7 @@
               {{ t('admin.scheduledTests.enabled') }}
             </label>
           </div>
-          <div class="flex items-end">
+          <div v-if="kind !== 'candy'" class="flex items-end">
             <div>
               <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
                 <Toggle v-model="newPlan.auto_recover" />
@@ -306,7 +306,7 @@
                   {{ t('admin.scheduledTests.enabled') }}
                 </label>
               </div>
-              <div class="flex items-end">
+              <div v-if="kind !== 'candy'" class="flex items-end">
                 <div>
                   <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
                     <Toggle v-model="editForm.auto_recover" />
@@ -484,6 +484,7 @@ const props = defineProps<{
   show: boolean
   accountId: number | null
   modelOptions: SelectOption[]
+  kind?: 'connection' | 'candy'
 }>()
 
 const emit = defineEmits<{
@@ -522,7 +523,7 @@ const newPlan = reactive({
   model_id: '' as string,
   cron_expression: '' as string,
   max_results: '100' as string,
-  enabled: true,
+  enabled: props.kind !== 'candy',
   auto_recover: false
 })
 
@@ -530,7 +531,7 @@ const resetNewPlan = () => {
   newPlan.model_id = ''
   newPlan.cron_expression = ''
   newPlan.max_results = '100'
-  newPlan.enabled = true
+  newPlan.enabled = props.kind !== 'candy'
   newPlan.auto_recover = false
 }
 
@@ -555,7 +556,7 @@ const loadPlans = async () => {
   if (!props.accountId) return
   loading.value = true
   try {
-    plans.value = await adminAPI.scheduledTests.listByAccount(props.accountId)
+    plans.value = (await adminAPI.scheduledTests.listByAccount(props.accountId)).filter(plan => (plan.test_kind || 'connection') === (props.kind || 'connection'))
   } catch (error: any) {
     appStore.showError(error?.message || 'Failed to load plans')
   } finally {
@@ -570,6 +571,7 @@ const handleCreate = async () => {
     const maxResults = Number(newPlan.max_results) || 100
     await adminAPI.scheduledTests.create({
       account_id: props.accountId,
+      test_kind: props.kind || 'connection',
       model_id: newPlan.model_id,
       cron_expression: newPlan.cron_expression,
       enabled: newPlan.enabled,

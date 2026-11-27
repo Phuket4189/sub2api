@@ -34,6 +34,8 @@ vi.mock('vue-i18n', () => ({
 function config(): MonitorConfig {
   return {
     version: 2,
+    candy_probes: [],
+    candy_history_limit: 100,
     enabled: true,
     refresh_interval_seconds: 60,
     platforms: [

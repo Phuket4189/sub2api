@@ -922,6 +922,9 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
 	if textChallenge {
 		payload["input"] = []map[string]string{{"role": "user", "content": prompt}}
+		if effort := c.GetString(channelCandyReasoningEffort); effort != "" {
+			payload["reasoning"] = map[string]string{"effort": effort}
+		}
 		delete(payload, "instructions")
 		if isOAuth {
 			// The Codex Responses endpoint requires the instructions field.
@@ -2189,6 +2192,9 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
 	if textChallenge {
 		payload["max_completion_tokens"] = 4096
+		if effort := c.GetString(channelCandyReasoningEffort); effort != "" {
+			payload["reasoning_effort"] = effort
+		}
 	}
 	payloadBytes, _ := json.Marshal(payload)
 
@@ -3390,6 +3396,10 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
 func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
+	return s.RunPlanTest(ctx, accountID, modelID, "connection")
+}
+
+func (s *AccountTestService) RunPlanTest(ctx context.Context, accountID int64, modelID, testKind string) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
 
 	w := httptest.NewRecorder()
@@ -3397,13 +3407,27 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 	ginCtx.Set(accountTestBackgroundKey, true)
 
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	var testErr error
+	switch testKind {
+	case "candy":
+		testErr = s.TestIntelligence(ginCtx, accountID, modelID, "candy")
+	case "connection", "":
+		testErr = s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	default:
+		return nil, fmt.Errorf("unknown scheduled test kind")
+	}
 
 	finishedAt := time.Now()
 	body := w.Body.String()
 	responseText, errMsg := parseTestSSEOutput(body)
 
 	status := "success"
+	if testKind == "candy" && testErr == nil && errMsg == "" && strings.TrimSpace(responseText) != "21" {
+		status, errMsg = "failed", "answer_mismatch"
+		if strings.TrimSpace(responseText) == "" {
+			errMsg = "empty_response"
+		}
+	}
 	if testErr != nil || errMsg != "" {
 		status = "failed"
 		if errMsg == "" && testErr != nil {
@@ -3412,12 +3436,13 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	}
 
 	return &ScheduledTestResult{
-		Status:       status,
-		ResponseText: responseText,
-		ErrorMessage: errMsg,
-		LatencyMs:    finishedAt.Sub(startedAt).Milliseconds(),
-		StartedAt:    startedAt,
-		FinishedAt:   finishedAt,
+		ExecutedModel: modelID,
+		Status:        status,
+		ResponseText:  responseText,
+		ErrorMessage:  errMsg,
+		LatencyMs:     finishedAt.Sub(startedAt).Milliseconds(),
+		StartedAt:     startedAt,
+		FinishedAt:    finishedAt,
 	}, nil
 }
 

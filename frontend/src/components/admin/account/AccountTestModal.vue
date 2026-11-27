@@ -404,6 +404,7 @@ import { computed, ref, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import AccountIntelligenceTest from './AccountIntelligenceTest.vue'
+import { isIntelligenceTextModel, supportsAccountIntelligence } from '@/utils/accountIntelligence'
 import AccountNumericProbe from './AccountNumericProbe.vue'
 import Select from '@/components/common/Select.vue'
 import TextArea from '@/components/common/TextArea.vue'
@@ -442,22 +443,13 @@ const testMethod = ref<TestMethod>('connection')
 const probePanel = ref<InstanceType<typeof AccountNumericProbe> | null>(null)
 const intelligencePanel = ref<InstanceType<typeof AccountIntelligenceTest> | null>(null)
 const panelRunning = ref(false)
-const canUseNumericProbe = computed(() => {
-  const account = props.account
-  if (!account || account.parent_account_id != null || account.extra?.synthetic_ui_test === true) return false
-  if (account.platform === 'anthropic') return account.type === 'apikey'
-  return account.platform === 'openai' && (account.type === 'apikey' || (
-    account.type === 'oauth' && String(account.credentials?.auth_mode ?? '').trim().toLowerCase() !== 'agentidentity'
-  ))
-})
+const canUseNumericProbe = computed(() => supportsAccountIntelligence(props.account))
 const status = ref<'idle' | 'connecting' | 'success' | 'error'>('idle')
 const outputLines = ref<OutputLine[]>([])
 const streamingContent = ref('')
 const errorMessage = ref('')
 const availableModels = ref<ClaudeModel[]>([])
-const textModels = computed(() => availableModels.value.filter(({ id }) =>
-  !/(?:image|imagine|dall-e|sora|veo|video|audio|tts|whisper|transcrib|speech|realtime|embedding|moderation|rerank)/i.test(id)
-))
+const textModels = computed(() => availableModels.value.filter(isIntelligenceTextModel))
 const testMethods = computed(() => {
   const methods: { id: TestMethod; label: string }[] = [
     { id: 'connection', label: 'admin.accounts.numericProbe.connection' }
