@@ -1275,6 +1275,7 @@ type TestAccountRequest struct {
 	ModelID             string `json:"model_id"`
 	Prompt              string `json:"prompt"`
 	Mode                string `json:"mode"`
+	Challenge           string `json:"challenge"`
 	NumericProbeCount   int    `json:"numeric_probe_count"`
 	NumericProbeVariant []int  `json:"numeric_probe_variant"`
 	// Optional media for Grok (and future) real generation tests.
@@ -1319,6 +1320,14 @@ func (h *AccountHandler) Test(c *gin.Context) {
 			return
 		}
 		_ = h.accountTestService.TestNumericProbe(c, accountID, req.ModelID, req.NumericProbeCount, req.NumericProbeVariant)
+		return
+	}
+	if req.Mode == service.AccountTestModeIntelligence {
+		if req.Prompt != "" || req.ImageDataURL != "" || req.AudioDataURL != "" || req.NumericProbeCount != 0 || len(req.NumericProbeVariant) != 0 {
+			response.BadRequest(c, "Intelligence tests accept only a model and a challenge")
+			return
+		}
+		_ = h.accountTestService.TestIntelligence(c, accountID, req.ModelID, req.Challenge)
 		return
 	}
 

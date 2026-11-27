@@ -1666,8 +1666,26 @@ export default {
       reAuthorizedSuccess: 'Account re-authorized successfully',
       // Test Modal
       testAccountConnection: 'Test Account Connection',
+      testModal: {
+        title: 'Account tests',
+        methodIntelligence: 'Intelligence test',
+        intelligence: {
+          challenge: 'Challenge',
+          candy: 'Candy reasoning puzzle',
+          pelican: 'Cycling pelican animation',
+          start: 'Run test',
+          call: 'Send one request to {model} using account {account}.',
+          correct: 'Correct (expected 21)',
+          incorrect: 'Incorrect (expected 21)',
+          raw: 'Model response',
+          preview: 'Animation preview',
+          previewHint: 'The preview renders supported SVG graphics and animations. Use the original response to assess the result.',
+          noPreview: 'No SVG graphics could be previewed. Check the model response.',
+          invalid: 'The model returned malformed data or too much content.'
+        }
+      },
       numericProbe: {
-        title: 'Model intelligence · Fingerprint probe',
+        title: 'Numeric fingerprint probe',
         method: 'Test method',
         connection: 'Connection test',
         consent: 'I authorize 3 potentially billable calls to {model} using account {account}.',

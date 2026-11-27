@@ -1,18 +1,12 @@
 package service
 
 import (
-	"context"
 	"fmt"
-	"regexp"
-	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	AccountTestModeNumericProbe = "numeric_probe"
-	maxNumericProbeStreamBytes  = 2 << 20
-)
+const AccountTestModeNumericProbe = "numeric_probe"
 
 // Copyright (c) 2026 xqy2006, MIT License. Prompt profiles from ModelTrace commit
 // 09a0ae5009d943aa6cb5dd3c914b83b7e70826ac, static/challenge-browser.js.
@@ -23,8 +17,6 @@ var numericProbePhrases = [][]string{
 	{"数字之间用清晰的常见分隔符即可。", "使用一种一致的常见分隔符即可。", "可以用逗号、空格或换行分隔。", "每个整数之间用逗号或空格清晰隔开即可。"},
 	{"取值范围为 1 至 355（含端点）的整数", "闭区间 [1, 355] 内的整数", "范围在 1 到 355（含端点）的整数"},
 }
-
-var numericProbeModelID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,199}$`)
 
 func numericProbePrompt(count int, variant []int) (string, error) {
 	if count < 308 || count > 342 || len(variant) != len(numericProbePhrases) {
@@ -52,28 +44,5 @@ func (s *AccountTestService) TestNumericProbe(c *gin.Context, accountID int64, m
 	if err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
-	if !numericProbeModelID.MatchString(modelID) {
-		return s.sendErrorAndEnd(c, "Select a text model for this account")
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
-	defer cancel()
-	c.Request = c.Request.WithContext(ctx)
-	account, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || account == nil {
-		return s.sendErrorAndEnd(c, "Account not found")
-	}
-	bindAccountTestPlatform(c, account)
-	if account.IsSyntheticUITest() || account.IsCredentialShadow() || account.IsOpenAIAgentIdentity() {
-		return s.sendErrorAndEnd(c, "This account cannot run a numeric probe")
-	}
-	if account.IsOpenAI() && (account.Type == AccountTypeAPIKey || account.Type == AccountTypeOAuth) {
-		if isOpenAIImageModel(account.GetMappedModel(modelID)) {
-			return s.sendErrorAndEnd(c, "Select a text model for this account")
-		}
-		return s.testOpenAIAccountConnection(c, account, modelID, prompt, AccountTestModeNumericProbe)
-	}
-	if account.Platform == PlatformAnthropic && account.Type == AccountTypeAPIKey {
-		return s.testClaudeTextConnection(c, account, modelID, prompt)
-	}
-	return s.sendErrorAndEnd(c, "Numeric probes support OpenAI API key or OAuth accounts and Anthropic API key accounts")
+	return s.runAccountTextChallenge(c, accountID, modelID, prompt, AccountTestModeNumericProbe)
 }

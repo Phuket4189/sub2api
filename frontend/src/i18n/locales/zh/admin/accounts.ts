@@ -1766,8 +1766,26 @@ export default {
       reAuthorizedSuccess: '账号重新授权成功',
       // Test Modal
       testAccountConnection: '测试账号连接',
+      testModal: {
+        title: '账号测试',
+        methodIntelligence: '智商测试',
+        intelligence: {
+          challenge: '测试题',
+          candy: '糖果推理',
+          pelican: '鹈鹕骑自行车动画',
+          start: '运行测试',
+          call: '使用账号 {account} 的模型 {model} 发起一次调用。',
+          correct: '答案正确（参考答案 21）',
+          incorrect: '答案不符（参考答案 21）',
+          raw: '模型原答',
+          preview: '动画预览',
+          previewHint: '预览展示可安全渲染的 SVG 图形和动画，可对照模型原答评估作品。',
+          noPreview: '未找到可预览的 SVG 图形，请查看模型原答。',
+          invalid: '模型返回的数据格式异常或内容过长。'
+        }
+      },
       numericProbe: {
-        title: '智商检测 · 探针检测',
+        title: '数字指纹探针',
         method: '测试方式',
         connection: '连接测试',
         consent: '我同意使用账号 {account} 的模型 {model} 发起 3 次可能计费的调用。',

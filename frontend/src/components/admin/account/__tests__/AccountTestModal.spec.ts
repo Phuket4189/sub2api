@@ -138,6 +138,48 @@ describe('AccountTestModal', () => {
     expect(global.fetch).not.toHaveBeenCalled()
   })
 
+  it('offers intelligence challenges for text models and cancels a running challenge on close', async () => {
+    const textModel = { id: 'gpt-5.4', display_name: 'GPT-5.4' }
+    getAvailableModels.mockResolvedValue([textModel, { id: 'gpt-image-1', display_name: 'GPT Image' }])
+    const cancel = vi.fn()
+    const wrapper = mountModal({
+      id: 24, name: 'OpenAI account', platform: 'openai', type: 'oauth', status: 'active'
+    }, {
+      AccountIntelligenceTest: {
+        name: 'AccountIntelligenceTest',
+        props: ['account', 'models', 'loading'],
+        emits: ['running'],
+        template: '<div />',
+        methods: { cancel }
+      }
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    const button = (key: string) => wrapper.findAll('button').find(item => item.text() === key)!
+    await button('admin.accounts.testModal.methodIntelligence').trigger('click')
+    const panel = wrapper.getComponent({ name: 'AccountIntelligenceTest' })
+    expect(panel.props('models')).toEqual([textModel])
+    expect(button('admin.accounts.startTest')).toBeUndefined()
+    expect(global.fetch).not.toHaveBeenCalled()
+    panel.vm.$emit('running', true)
+    await flushPromises()
+    expect(button('admin.accounts.numericProbe.connection').element.disabled).toBe(true)
+    await button('common.close').trigger('click')
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['openai', 'gpt-image-1'],
+    ['gemini', 'gemini-2.0-flash']
+  ])('hides intelligence tests for unsupported account/model combinations (%s, %s)', async (platform, id) => {
+    getAvailableModels.mockResolvedValue([{ id, display_name: id }])
+    const wrapper = mountModal({ id: 23, name: 'Model test', platform, type: 'apikey', status: 'active' })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('admin.accounts.testModal.methodIntelligence')
+    expect(wrapper.text()).toContain('admin.accounts.startTest')
+  })
+
   it('gemini 图片模型测试会携带提示词并渲染图片预览', async () => {
     const wrapper = mountModal()
     await wrapper.setProps({ show: true })
