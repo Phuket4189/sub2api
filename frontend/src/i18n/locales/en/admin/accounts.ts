@@ -1,5 +1,13 @@
 export default {
     accounts: {
+      ticketHealth: {
+        label: 'Tickets', series: 'Ticket observations · last six hours', unavailable: 'Ticket data unavailable',
+        streak: 'Consecutive anomalies: {n}', paused: 'Auto-paused', issued: 'Issued', stable: 'Stable', anomaly: 'Anomaly', unknown: 'Unknown',
+        empty: 'No samples',
+        settings: 'Ticket auto-pause', threshold: 'Consecutive anomalies before pausing',
+        settingHint: '0 records observations only. Values 1–20 pause scheduling at the threshold; default: 3.',
+        retry: 'Retry', loadFailed: 'Could not read the saved threshold.', saveFailed: 'Could not save the threshold.'
+      },
       title: 'Account Management',
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',

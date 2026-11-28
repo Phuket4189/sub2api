@@ -1268,7 +1268,23 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export interface TicketHealthBucket {
+  start: string
+  issued: number
+  stable: number
+  anomaly: number
+  unknown: number
+}
+
+export interface AccountTicketHealth {
+  streak: number
+  auto_paused: boolean
+  buckets: TicketHealthBucket[]
+}
+
 export interface Account {
+  ticket_health?: AccountTicketHealth
+  ticket_health_unavailable?: boolean
   id: number
   name: string
   notes?: string | null

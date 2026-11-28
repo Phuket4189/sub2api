@@ -77,6 +77,7 @@ const DataTableStub = defineComponent({
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
         <slot name="cell-groups" :row="row" />
+        <slot name="cell-status" :row="row" />
         <slot name="cell-usage" :row="row" />
         <slot name="cell-actions" :row="row" />
       </div></template>
@@ -355,6 +356,32 @@ describe('admin AccountsView lite account list', () => {
       expect.objectContaining({ lite: '1' }),
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
+    wrapper.unmount()
+  })
+
+  it('refreshes ticket-only changes, carries list summaries through mutations, and clears a re-enabled latch', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const buckets = Array.from({length: 6}, (_,i) => ({ start: new Date(Date.UTC(2026, 7, 4, i)).toISOString(), issued: 0, stable: 0, anomaly: 0, unknown: 0 }))
+    const initial = { ...listRow, schedulable: false, ticket_health: { streak: 0, auto_paused: false, buckets } }
+    listAccounts.mockResolvedValue({ items: [initial], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    const next = { ...initial, ticket_health: { streak: 3, auto_paused: true, buckets: buckets.map((b,i) => i === 5 ? { ...b, anomaly: 3 } : b) } }
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'health-changed', data: { items: [next], total: 1, pages: 1 } })
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(wrapper.findAll('[data-kind=anomaly]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('×3')
+    const edit = wrapper.findComponent(EditAccountModalStub)
+    edit.vm.$emit('updated', { ...listRow, schedulable: false, name: 'renamed' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('×3')
+    edit.vm.$emit('updated', { ...listRow, schedulable: true, name: 'renamed' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('×3')
+    expect(wrapper.findAll('[data-kind=anomaly]')).toHaveLength(1)
     wrapper.unmount()
   })
 

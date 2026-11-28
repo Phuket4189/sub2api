@@ -121,6 +121,10 @@
                           {{ t('admin.accounts.toolActions') }}
                         </div>
                       </div>
+                      <button class="account-tools-menu-item" @click="closeAccountToolsDropdown(); showTicketHealthSettings = true">
+                        <span class="account-tools-menu-icon bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300"><Icon name="shield" size="sm" /></span>
+                        <span class="flex-1 text-left">{{ t('admin.accounts.ticketHealth.settings') }}</span>
+                      </button>
                       <button class="account-tools-menu-item" @click="openErrorPassthrough">
                         <span class="account-tools-menu-icon bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-300">
                           <Icon name="shield" size="sm" />
@@ -300,8 +304,9 @@
             <AccountCapacityCell :account="row" />
           </template>
           <template #cell-status="{ row }">
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-col items-start gap-1">
               <AccountStatusIndicator :account="row" @show-temp-unsched="handleShowTempUnsched" />
+              <TicketHealthStrip v-if="row.ticket_health || row.ticket_health_unavailable" :health="row.ticket_health" :unavailable="row.ticket_health_unavailable" />
             </div>
           </template>
           <template #cell-schedulable="{ row }">
@@ -497,6 +502,7 @@
       </label>
     </ConfirmDialog>
     <ErrorPassthroughRulesModal :show="showErrorPassthrough" @close="showErrorPassthrough = false" />
+    <TicketHealthSettingsDialog v-if="showTicketHealthSettings" @close="showTicketHealthSettings = false" />
     <TLSFingerprintProfilesModal :show="showTLSFingerprintProfiles" @close="showTLSFingerprintProfiles = false" />
     <TotpStepUpDialog :controller="accountExportStepUp" />
   </AppLayout>
@@ -533,6 +539,8 @@ import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
 import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.vue'
 import type { SelectOption } from '@/components/common/Select.vue'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
+import TicketHealthStrip from '@/components/admin/account/TicketHealthStrip.vue'
+import TicketHealthSettingsDialog from '@/components/admin/account/TicketHealthSettingsDialog.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
@@ -676,6 +684,7 @@ useIntervalFn(() => { upstreamBillingNow.value = Date.now() }, 60_000)
 
 // Account tools dropdown
 const showAccountToolsDropdown = ref(false)
+const showTicketHealthSettings = ref(false)
 const accountToolsDropdownRef = ref<HTMLElement | null>(null)
 const accountToolsTriggerRef = ref<HTMLElement | null>(null)
 const accountToolsDropdownPosition = reactive({
@@ -1456,6 +1465,7 @@ const isAnyModalOpen = computed(() => {
     showStats.value ||
     showSchedulePanel.value ||
     showErrorPassthrough.value ||
+    showTicketHealthSettings.value ||
     showTLSFingerprintProfiles.value
   )
 })
@@ -1475,6 +1485,8 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
+    current.ticket_health_unavailable !== next.ticket_health_unavailable ||
+    JSON.stringify(current.ticket_health) !== JSON.stringify(next.ticket_health) ||
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
@@ -2032,7 +2044,9 @@ const handleBulkProbeUpstreamBilling = async () => {
 const updateSchedulableInList = (accountIds: number[], schedulable: boolean) => {
   if (accountIds.length === 0) return
   const idSet = new Set(accountIds)
-  accounts.value = accounts.value.map((account) => (idSet.has(account.id) ? { ...account, schedulable } : account))
+  accounts.value = accounts.value.map((account) => idSet.has(account.id)
+    ? { ...account, ...mergeTicketHealth(account, { ...account, ticket_health: undefined, ticket_health_unavailable: undefined, schedulable }), schedulable }
+    : account)
 }
 const normalizeBulkSchedulableResult = (
   result: {
@@ -2264,8 +2278,19 @@ const accountMatchesCurrentFilters = (account: Account) => {
   if (search && !account.name.toLowerCase().includes(search)) return false
   return true
 }
+function mergeTicketHealth(previous: Account, updated: Account): Pick<Account, 'ticket_health' | 'ticket_health_unavailable'> {
+  if (updated.ticket_health_unavailable) return { ticket_health: undefined, ticket_health_unavailable: true }
+  if (updated.ticket_health) return { ticket_health: updated.ticket_health, ticket_health_unavailable: undefined }
+  if (previous.platform !== updated.platform || previous.type !== updated.type) return {}
+  const prior = previous.ticket_health
+  // Successful manual re-enable resets the latch/streak in the same DB update; hourly counts survive.
+  return { ticket_health: prior && !previous.schedulable && updated.schedulable ? { ...prior, auto_paused: false, streak: 0 } : prior,
+    ticket_health_unavailable: previous.ticket_health_unavailable }
+}
+
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...updatedAccount,
+  ...mergeTicketHealth(oldAccount, updatedAccount),
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
   active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions

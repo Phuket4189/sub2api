@@ -1,5 +1,13 @@
 export default {
     accounts: {
+      ticketHealth: {
+        label: '门票', series: '门票观察 · 最近六小时', unavailable: '门票数据读取失败',
+        streak: '连续异常：{n} 次', paused: '自动停调', issued: '签发', stable: '稳定', anomaly: '异常', unknown: '未知',
+        empty: '无样本',
+        settings: '门票异常自动停调', threshold: '停调所需连续异常次数',
+        settingHint: '0 表示仅记录观察。设为 1–20 时，连续异常达到阈值即暂停调度；默认值为 3。',
+        retry: '重新读取', loadFailed: '读取已保存的阈值失败。', saveFailed: '保存阈值失败。'
+      },
       title: '账号管理',
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
