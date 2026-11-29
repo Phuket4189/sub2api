@@ -34,6 +34,7 @@ export interface LatencyMetric {
 }
 
 export interface MonitorMetric {
+  has_samples?: boolean
   success_requests: number
   error_requests: number
   request_count: number
@@ -99,6 +100,8 @@ export interface MonitorCoverage {
 }
 
 export interface MonitorConfig {
+  candy_probes?: Array<{ group_id: number; enabled: boolean; model: string; reasoning_effort: string; interval_minutes: number }>
+  candy_history_limit?: number
   version: number
   enabled: boolean
   refresh_interval_seconds: 60 | 300
@@ -159,6 +162,8 @@ export interface MonitorMatrixBucket {
 }
 
 export interface MonitorMatrixRow {
+  group_rate_multiplier?: number
+  candy_checks?: MonitorCandyCheck[]
   platform: string
   group_id?: number
   group_name?: string
@@ -172,6 +177,19 @@ export interface MonitorMatrixResponse {
   coverage: MonitorCoverage
   group_by: MonitorMatrixGroupBy
   items: MonitorMatrixRow[]
+}
+
+export interface MonitorCandyCheck {
+  model: string
+  reasoning_effort: string
+  interval_minutes: number
+  history_limit: number
+  results: Array<{
+    checked_at: string
+    verdict: 'correct' | 'incorrect' | 'error'
+    latency_ms?: number
+    answer_preview?: string
+  }>
 }
 
 export interface MonitorDimensions {

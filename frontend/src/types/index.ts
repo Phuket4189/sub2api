@@ -2555,6 +2555,7 @@ export interface TotpLogin2FARequest {
 // ==================== Scheduled Test Types ====================
 
 export interface ScheduledTestPlan {
+  test_kind?: 'connection' | 'candy'
   id: number
   account_id: number
   model_id: string
@@ -2581,6 +2582,7 @@ export interface ScheduledTestResult {
 }
 
 export interface CreateScheduledTestPlanRequest {
+  test_kind?: 'connection' | 'candy'
   account_id: number
   model_id: string
   cron_expression: string

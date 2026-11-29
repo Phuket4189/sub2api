@@ -1282,6 +1282,7 @@ type TestAccountRequest struct {
 	ModelID             string `json:"model_id"`
 	Prompt              string `json:"prompt"`
 	Mode                string `json:"mode"`
+	Challenge           string `json:"challenge"`
 	NumericProbeCount   int    `json:"numeric_probe_count"`
 	NumericProbeVariant []int  `json:"numeric_probe_variant"`
 	// Optional media for Grok (and future) real generation tests.
@@ -1326,6 +1327,14 @@ func (h *AccountHandler) Test(c *gin.Context) {
 			return
 		}
 		_ = h.accountTestService.TestNumericProbe(c, accountID, req.ModelID, req.NumericProbeCount, req.NumericProbeVariant)
+		return
+	}
+	if req.Mode == service.AccountTestModeIntelligence {
+		if req.Prompt != "" || req.ImageDataURL != "" || req.AudioDataURL != "" || req.NumericProbeCount != 0 || len(req.NumericProbeVariant) != 0 {
+			response.BadRequest(c, "Intelligence tests accept only a model and a challenge")
+			return
+		}
+		_ = h.accountTestService.TestIntelligence(c, accountID, req.ModelID, req.Challenge)
 		return
 	}
 
@@ -2824,6 +2833,29 @@ func (h *AccountHandler) SetSchedulable(c *gin.Context) {
 	}
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+}
+
+func (h *AccountHandler) RunStateProbe(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	var request struct {
+		ModelID string `json:"model_id" binding:"required"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 2048))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || request.ModelID == "" || decoder.Decode(&struct{}{}) != io.EOF {
+		response.BadRequest(c, "Supply a model_id only")
+		return
+	}
+	result, err := h.accountTestService.RunAccountStateProbe(c.Request.Context(), accountID, request.ModelID)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	response.Success(c, result)
 }
 
 // GetAvailableModels handles getting available models for an account

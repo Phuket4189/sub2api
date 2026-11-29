@@ -29,6 +29,12 @@ func NewScheduledTestService(
 
 // CreatePlan validates the cron expression, computes next_run_at, and persists the plan.
 func (s *ScheduledTestService) CreatePlan(ctx context.Context, plan *ScheduledTestPlan) (*ScheduledTestPlan, error) {
+	if plan.TestKind == "" {
+		plan.TestKind = "connection"
+	}
+	if err := validatePlanKind(plan); err != nil {
+		return nil, err
+	}
 	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron expression: %w", err)
@@ -54,6 +60,9 @@ func (s *ScheduledTestService) ListPlansByAccount(ctx context.Context, accountID
 
 // UpdatePlan validates cron and updates the plan.
 func (s *ScheduledTestService) UpdatePlan(ctx context.Context, plan *ScheduledTestPlan) (*ScheduledTestPlan, error) {
+	if err := validatePlanKind(plan); err != nil {
+		return nil, err
+	}
 	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron expression: %w", err)
@@ -61,6 +70,32 @@ func (s *ScheduledTestService) UpdatePlan(ctx context.Context, plan *ScheduledTe
 	plan.NextRunAt = &nextRun
 
 	return s.planRepo.Update(ctx, plan)
+}
+
+func validatePlanKind(plan *ScheduledTestPlan) error {
+	switch plan.TestKind {
+	case "", "connection":
+	case "candy":
+		if !textChallengeModelID.MatchString(plan.ModelID) {
+			return fmt.Errorf("select a text model for the candy test")
+		}
+		plan.AutoRecover = false
+	default:
+		return fmt.Errorf("unsupported scheduled test kind")
+	}
+	return nil
+}
+
+func (s *ScheduledTestService) SaveManualCandy(ctx context.Context, accountID int64, model string, result *ScheduledTestResult) error {
+	id, err := s.planRepo.ManualCandyPlan(ctx, accountID, model)
+	if err != nil {
+		return err
+	}
+	return s.SaveResult(ctx, id, 100, result)
+}
+
+func (s *ScheduledTestService) CandyHistory(ctx context.Context, accountID int64) ([]CandyHistoryRow, error) {
+	return s.resultRepo.ListCandyHistory(ctx, accountID)
 }
 
 // DeletePlan removes a plan and its results (via CASCADE).

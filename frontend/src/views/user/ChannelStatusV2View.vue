@@ -43,6 +43,10 @@
               </span>
             </div>
           </div>
+          <div class="flex items-center gap-2">
+          <button type="button" class="btn btn-secondary btn-sm" :aria-pressed="detailed" @click="detailed = !detailed">
+            {{ t(detailed ? 'channelMonitorV2.cards.overview' : 'channelMonitorV2.cards.details') }}
+          </button>
           <button
             class="btn btn-secondary btn-icon flex h-8 w-8 items-center justify-center rounded-lg bg-gray-100 text-gray-500 hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-400 dark:hover:bg-dark-600"
             type="button"
@@ -52,11 +56,12 @@
           >
             <Icon name="refresh" size="sm" :class="loading ? 'animate-spin' : ''" />
           </button>
+          </div>
         </header>
 
         <!-- First-upgrade silent backfill: show until 30d product window is covered -->
         <div
-          v-if="bootstrapActive"
+          v-if="bootstrapActive && detailed"
           class="border-b border-blue-100 bg-blue-50/90 px-5 py-3 dark:border-blue-900/40 dark:bg-blue-950/40 sm:px-6"
           role="status"
           aria-live="polite"
@@ -108,6 +113,7 @@
             </button>
           </div>
 
+          <template v-if="detailed">
           <span class="mx-0.5 hidden h-5 w-px shrink-0 bg-gray-200 dark:bg-dark-700 sm:block" aria-hidden="true"></span>
 
           <FilterMultiSelect
@@ -190,9 +196,20 @@
               {{ option.label }}
             </button>
           </div>
+          </template>
+          <template v-else>
+            <span class="ml-3 text-xs text-gray-500 dark:text-gray-400">{{ t('channelMonitorV2.cards.passive') }}</span>
+            <span v-if="snapshot && (snapshot.metrics.has_samples || snapshot.metrics.request_count > 0)" class="ml-auto text-xs text-gray-500 dark:text-gray-400">
+              {{ t('channelMonitorV2.cards.availability') }} {{ formatPercent(1 - snapshot.metrics.error_rate) }} ·
+              {{ t('channelMonitorV2.metrics.cacheRate') }} {{ formatPercent(snapshot.metrics.cache_rate) }}
+            </span>
+          </template>
         </div>
       </section>
 
+      <MonitorStatusCards v-if="!detailed" :rows="matrix?.group_by === 'platform_group' ? matrix.items : []" :coverage="matrix?.coverage" :loading="loading"
+        :now="now" :countdown="Math.max(0, Math.ceil((refreshAt - now) / 1000))" />
+      <template v-else>
       <!-- Overview KPI: success · TTFT · tokens/s(optional) · cache · (+ RPM when throughput visible) -->
       <section
         v-if="snapshot"
@@ -453,6 +470,7 @@
           </div>
         </div>
       </section>
+      </template>
     </div>
   </AppLayout>
 </template>
@@ -470,6 +488,7 @@ import MetricCell from '@/features/channel-monitor-v2/MetricCell.vue'
 import MonitorRankBadge from '@/features/channel-monitor-v2/MonitorRankBadge.vue'
 import MonitorTrendChart from '@/features/channel-monitor-v2/MonitorTrendChart.vue'
 import RelayPulseMatrix from '@/features/channel-monitor-v2/RelayPulseMatrix.vue'
+import MonitorStatusCards from '@/features/channel-monitor-v2/MonitorStatusCards.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -506,6 +525,9 @@ type HealthMode = 'overall' | 'success' | 'ttft' | 'cache'
 type TrendView = 'pulse' | 'line'
 
 const route = useRoute()
+const detailed = ref(route.query.view === 'detail' || (!route.query.view && Boolean(route.query.group_by || route.query.model || route.query.platform || route.query.group)))
+const now = ref(Date.now())
+const refreshAt = ref(now.value)
 const router = useRouter()
 const authStore = useAuthStore()
 const appStore = useAppStore()
@@ -692,6 +714,7 @@ function parseTrendView(value: unknown): TrendView {
 function syncQuery() {
   void router.replace({
     query: {
+      view: detailed.value ? 'detail' : 'cards',
       range: filter.value.range,
       platform: filter.value.platforms.join(',') || undefined,
       group: filter.value.groupIds.join(',') || undefined,
@@ -719,13 +742,13 @@ async function loadDimensions(signal?: AbortSignal, id = sequence) {
 async function loadMetrics(signal?: AbortSignal, id = sequence) {
   const [nextSnapshot, nextMatrix] = await Promise.all([
     api.getSnapshot(filter.value, isAdmin.value, signal),
-    api.getMatrix(filter.value, matrixGroupBy.value, isAdmin.value, signal),
+    api.getMatrix(filter.value, detailed.value ? matrixGroupBy.value : 'platform_group', isAdmin.value, signal),
   ])
   if (id !== sequence) return
   snapshot.value = nextSnapshot
   matrix.value = nextMatrix
   scheduleAutoRefresh()
-  await loadTab(signal, id)
+  if (detailed.value) await loadTab(signal, id)
 }
 
 async function reload(silent = true) {
@@ -738,7 +761,7 @@ async function reload(silent = true) {
   try {
     // Catalog + metrics in parallel; catalog ignores dimension filters so options never shrink.
     await Promise.all([
-      loadDimensions(request.signal, id),
+      detailed.value ? loadDimensions(request.signal, id) : Promise.resolve(),
       loadMetrics(request.signal, id),
     ])
   } catch (error) {
@@ -814,14 +837,21 @@ function scheduleAutoRefresh() {
     autoRefreshTimer = null
   }
   // Poll faster while first-upgrade bootstrap is filling 90m→30d so the progress bar moves.
-  const seconds = bootstrapActive.value
-    ? 10
-    : snapshot.value?.config?.refresh_interval_seconds || 300
+  let seconds: number = snapshot.value?.config?.refresh_interval_seconds || 300
+  for (const row of matrix.value?.items || []) {
+    for (const check of row.candy_checks || []) {
+      if (check.interval_minutes > 0) seconds = Math.min(seconds, check.interval_minutes * 60)
+    }
+  }
+  const delay = (bootstrapActive.value ? 10 : Math.max(60, seconds)) * 1000
+  refreshAt.value = Date.now() + delay
   autoRefreshTimer = window.setInterval(() => {
-    if (!loading.value && !refreshing.value) {
+    now.value = Date.now()
+    if (now.value >= refreshAt.value && !loading.value && !refreshing.value) {
+      refreshAt.value = now.value + delay
       void reload(true)
     }
-  }, Math.max(bootstrapActive.value ? 10 : 60, seconds) * 1000)
+  }, 1000)
 }
 function drillModel(row: MonitorModelRow) {
   filter.value.platforms = [row.platform]
@@ -909,6 +939,10 @@ watch(
   },
   { deep: true }
 )
+watch(detailed, () => {
+  syncQuery()
+  void reload(false)
+})
 watch(matrixGroupBy, () => {
   syncQuery()
   void reloadMetricsOnly(true)

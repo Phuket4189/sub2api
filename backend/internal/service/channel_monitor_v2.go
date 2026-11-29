@@ -37,6 +37,8 @@ type ChannelMonitorV2PlatformConfig struct {
 }
 
 type ChannelMonitorV2Config struct {
+	CandyProbes            []ChannelMonitorV2CandyProbe     `json:"candy_probes,omitempty"`
+	CandyHistoryLimit      int                              `json:"candy_history_limit"`
 	Version                int                              `json:"version"`
 	Enabled                bool                             `json:"enabled"`
 	RefreshIntervalSeconds int                              `json:"refresh_interval_seconds"`
@@ -89,6 +91,7 @@ type ChannelMonitorV2Filter struct {
 }
 
 type ChannelMonitorV2Metric struct {
+	HasSamples               bool                    `json:"has_samples"`
 	SuccessRequests          int64                   `json:"success_requests"`
 	ErrorRequests            int64                   `json:"error_requests"`
 	RequestCount             int64                   `json:"request_count"`
@@ -244,13 +247,16 @@ type ChannelMonitorV2ModelRow struct {
 }
 
 type ChannelMonitorV2MatrixRow struct {
-	Platform  string                       `json:"platform"`
-	GroupID   *int64                       `json:"group_id,omitempty"`
-	GroupName string                       `json:"group_name,omitempty"`
-	Model     string                       `json:"model,omitempty"`
-	Metrics   ChannelMonitorV2Metric       `json:"metrics"`
-	Health    ChannelMonitorV2Health       `json:"health"`
-	Buckets   []ChannelMonitorV2TrendPoint `json:"buckets"`
+	Candy               *ChannelMonitorV2CandyHistory  `json:"candy,omitempty"`
+	CandyChecks         []ChannelMonitorV2CandyHistory `json:"candy_checks,omitempty"`
+	GroupRateMultiplier *float64                       `json:"group_rate_multiplier,omitempty"`
+	Platform            string                         `json:"platform"`
+	GroupID             *int64                         `json:"group_id,omitempty"`
+	GroupName           string                         `json:"group_name,omitempty"`
+	Model               string                         `json:"model,omitempty"`
+	Metrics             ChannelMonitorV2Metric         `json:"metrics"`
+	Health              ChannelMonitorV2Health         `json:"health"`
+	Buckets             []ChannelMonitorV2TrendPoint   `json:"buckets"`
 }
 
 type ChannelMonitorV2Matrix struct {
@@ -376,6 +382,7 @@ func ChannelMonitorV2BootstrapProgress(now, coveredFrom time.Time, hasData bool)
 }
 
 type ChannelMonitorV2Service struct {
+	candy    *ChannelMonitorV2CandyService
 	repo     ChannelMonitorV2Repository
 	settings channelMonitorRuntimeReader
 	now      func() time.Time
@@ -437,6 +444,33 @@ func (s *ChannelMonitorV2Service) UpdateConfig(ctx context.Context, cfg ChannelM
 		return nil, err
 	}
 	cfg.UpdatedBy = &actorID
+	if cfg.CandyProbes == nil || cfg.CandyHistoryLimit == 0 {
+		current, err := s.repo.GetConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if current != nil {
+			if cfg.CandyProbes == nil {
+				cfg.CandyProbes = current.CandyProbes
+			}
+			if cfg.CandyHistoryLimit == 0 {
+				cfg.CandyHistoryLimit = current.CandyHistoryLimit
+			}
+		}
+	}
+	if err := normalizeChannelMonitorV2CandyProbes(cfg.CandyProbes); err != nil {
+		return nil, err
+	}
+	limit, err := normalizeChannelMonitorV2CandyHistoryLimit(cfg.CandyHistoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	cfg.CandyHistoryLimit = limit
+	if s.candy != nil {
+		if err := s.candy.validateGroups(ctx, cfg.CandyProbes); err != nil {
+			return nil, err
+		}
+	}
 	return s.repo.UpdateConfig(ctx, cfg, expectedVersion)
 }
 
@@ -538,6 +572,11 @@ func (s *ChannelMonitorV2Service) Matrix(ctx context.Context, filter ChannelMoni
 			}
 		}
 	}
+	if s.candy != nil && matrix != nil && groupBy == ChannelMonitorV2GroupByPlatformGroup {
+		if err := s.candy.attachHistory(ctx, matrix, cfg, admin); err != nil {
+			return nil, err
+		}
+	}
 	return matrix, nil
 }
 
@@ -625,6 +664,7 @@ func redactChannelMonitorV2PublicConfig(cfg *ChannelMonitorV2Config) {
 	cfg.GroupIDs = nil
 	cfg.IgnoredErrorCategories = nil
 	cfg.UpdatedBy = nil
+	cfg.CandyProbes = nil
 	for i := range cfg.Platforms {
 		cfg.Platforms[i].Models = nil
 	}
@@ -639,6 +679,7 @@ func redactChannelMonitorV2Metric(m *ChannelMonitorV2Metric, hideThroughput bool
 		return
 	}
 	m.SuccessRequests = 0
+	m.HasSamples = m.HasSamples || m.RequestCount > 0
 	m.ErrorRequests = 0
 	m.RequestCount = 0
 	m.InputTokens = 0

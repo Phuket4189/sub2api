@@ -1,8 +1,10 @@
 package admin
 
 import (
+	"context"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -12,14 +14,16 @@ import (
 // ScheduledTestHandler handles admin scheduled-test-plan management.
 type ScheduledTestHandler struct {
 	scheduledTestSvc *service.ScheduledTestService
+	accountTestSvc   *service.AccountTestService
 }
 
 // NewScheduledTestHandler creates a new ScheduledTestHandler.
-func NewScheduledTestHandler(scheduledTestSvc *service.ScheduledTestService) *ScheduledTestHandler {
-	return &ScheduledTestHandler{scheduledTestSvc: scheduledTestSvc}
+func NewScheduledTestHandler(scheduledTestSvc *service.ScheduledTestService, accountTestSvc *service.AccountTestService) *ScheduledTestHandler {
+	return &ScheduledTestHandler{scheduledTestSvc: scheduledTestSvc, accountTestSvc: accountTestSvc}
 }
 
 type createScheduledTestPlanRequest struct {
+	TestKind       string `json:"test_kind" binding:"omitempty,oneof=connection candy"`
 	AccountID      int64  `json:"account_id" binding:"required"`
 	ModelID        string `json:"model_id"`
 	CronExpression string `json:"cron_expression" binding:"required"`
@@ -61,10 +65,11 @@ func (h *ScheduledTestHandler) Create(c *gin.Context) {
 	}
 
 	plan := &service.ScheduledTestPlan{
+		TestKind:       req.TestKind,
 		AccountID:      req.AccountID,
 		ModelID:        req.ModelID,
 		CronExpression: req.CronExpression,
-		Enabled:        true,
+		Enabled:        req.TestKind != "candy",
 		MaxResults:     req.MaxResults,
 	}
 	if req.Enabled != nil {
@@ -74,12 +79,59 @@ func (h *ScheduledTestHandler) Create(c *gin.Context) {
 		plan.AutoRecover = *req.AutoRecover
 	}
 
+	if plan.TestKind == "candy" {
+		if err := h.accountTestSvc.ValidateCandyAccount(c.Request.Context(), plan.AccountID, plan.ModelID); err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+	}
 	created, err := h.scheduledTestSvc.CreatePlan(c.Request.Context(), plan)
 	if err != nil {
 		response.BadRequest(c, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, created)
+}
+
+func (h *ScheduledTestHandler) CandyHistory(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "invalid account id")
+		return
+	}
+	rows, err := h.scheduledTestSvc.CandyHistory(c.Request.Context(), id)
+	if err != nil {
+		response.InternalError(c, "could not read test history")
+		return
+	}
+	response.Success(c, rows)
+}
+
+func (h *ScheduledTestHandler) RunCandy(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	var req struct {
+		ModelID string `json:"model_id" binding:"required,max=200"`
+	}
+	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil {
+		response.BadRequest(c, "invalid account or model")
+		return
+	}
+	if err := h.accountTestSvc.ValidateCandyAccount(c.Request.Context(), id, req.ModelID); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	result, err := h.accountTestSvc.RunPlanTest(c.Request.Context(), id, req.ModelID, "candy")
+	if err != nil {
+		response.InternalError(c, "could not run candy test")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancel()
+	if err = h.scheduledTestSvc.SaveManualCandy(ctx, id, req.ModelID, result); err != nil {
+		response.InternalError(c, "could not save candy result")
+		return
+	}
+	response.Success(c, result)
 }
 
 // Update PUT /admin/scheduled-test-plans/:id

@@ -1,51 +1,33 @@
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { parseProxyBatch, parseProxyLine } from '@/utils/proxyImport'
 
-// parseProxyUrl is not exported; assert on the source to lock in the
-// bracketed-IPv6 host alternative and exercise the regex directly.
-const source = readFileSync(
-  resolve(process.cwd(), 'src/views/admin/ProxiesView.vue'),
-  'utf8'
-)
-
-function extractRegex(): RegExp {
-  const match = source.match(/const regex =\s*\n?\s*(\/\^\(https\?[^;\n]+\/i)\n/)
-  expect(match, 'parseProxyUrl regex not found in ProxiesView.vue').toBeTruthy()
-  return new RegExp((match as RegExpMatchArray)[1].slice(1, -2), 'i')
-}
-
-describe('proxy batch URL parsing (IPv6 support)', () => {
-  it('keeps bracketed-IPv6 host alternative in the regex', () => {
-    expect(source).toContain('\\[[0-9a-f:.]+\\]')
-  })
-
-  const regex = extractRegex()
-
+describe('quick proxy import', () => {
   it.each([
-    ['socks5://[2001:db8::1]:1080', true],
-    ['socks5h://[2001:db8::1]:1080', true],
-    ['http://[::1]:8080', true],
-    ['socks5://user:pass@[2001:db8::1]:1080', true],
-    ['socks5://proxy.example.com:1080', true],
-    ['http://192.168.1.1:8080', true],
-    ['socks5://user:pass@proxy.example.com:1080', true],
-    // bare IPv6 without brackets is ambiguous with host:port — rejected
-    ['socks5://2001:db8::1:1080', false],
-    // unsupported schemes / malformed ports stay invalid
-    ['ftp://example.com:21', false],
-    ['socks5://example.com:port', false]
-  ])('%s => %s', (line, expected) => {
-    expect(regex.test(line)).toBe(expected)
+    ['proxy.example.test:1080', 'socks5h', 'proxy.example.test', '', ''],
+    ['proxy.example.test:1080:user:p%40ss', 'socks5h', 'proxy.example.test', 'user', 'p@ss'],
+    ['user:p%40ss@proxy.example.test:1080', 'socks5h', 'proxy.example.test', 'user', 'p@ss'],
+    ['user:p%40ss:proxy.example.test:1080', 'socks5h', 'proxy.example.test', 'user', 'p@ss'],
+    ['hTTps://user:p%40ss@proxy.example.test:1080', 'https', 'proxy.example.test', 'user', 'p@ss'],
+    ['http://proxy.example.test:1080', 'http', 'proxy.example.test', '', ''],
+    ['[2001:db8::1]:1080', 'socks5h', '2001:db8::1', '', ''],
+    ['[2001:db8::1]:1080:user:pass:word', 'socks5h', '2001:db8::1', 'user', 'pass:word'],
+    ['u:p:[2001:db8::1]:1080', 'socks5h', '2001:db8::1', 'u', 'p'],
+    ['socks5://u:p@[2001:db8::1]:1080', 'socks5', '2001:db8::1', 'u', 'p'],
+    ['socks5h://u:p@[::1]:1080', 'socks5h', '::1', 'u', 'p'],
+    ['user:p%broken:proxy.example.test:1080', 'socks5h', 'proxy.example.test', 'user', 'p%broken']
+  ])('parses %s', (line, protocol, host, username, password) => {
+    expect(parseProxyLine(line, 'socks5h')).toEqual({ protocol, host, port: 1080, username, password })
   })
 
-  it('extracts bare IPv6 host without brackets', () => {
-    const m = 'socks5://user:pass@[2001:db8::1]:1080'.match(regex)
-    expect(m).toBeTruthy()
-    const [, , username, password, rawHost, port] = m as RegExpMatchArray
-    expect(username).toBe('user')
-    expect(password).toBe('pass')
-    expect(rawHost.replace(/^\[|\]$/g, '')).toBe('2001:db8::1')
-    expect(port).toBe('1080')
+  it.each(['ftp://example.test:21', 'http://2001:db8::1:1080', 'socks5://::1:1080',
+    'proxy.test:0', 'proxy.test:65536', 'proxy.test:12x', 'http://example.test:80/path',
+    'http://invalid host:80', '[::abc:::1]:1080', 'http://u:p:proxy.test:80', 'a:b@@host:80',
+    'fd12:3456::1:1080', '2001:1:2:3:4:5:6:7:1080'
+  ])('rejects %s', line => expect(parseProxyLine(line, 'http')).toBeNull())
+
+  it('counts unique endpoints, ignores blank lines and retains distinct credentials', () => {
+    const parsed = parseProxyBatch('proxy.test:1080:u:p\n\nhttps://u:p@PROXY.test:1080\nu:q:proxy.test:1080\ninvalid\n', 'http')
+    expect(parsed).toMatchObject({ total: 4, valid: 2, duplicate: 1, invalid: 1 })
+    expect(parsed.proxies.map(({ password }) => password)).toEqual(['p', 'q'])
   })
 })

@@ -1,6 +1,14 @@
 <template>
   <AppLayout>
-    <TablePageLayout>
+    <nav class="mb-5 flex flex-wrap gap-2" :aria-label="t('admin.proxies.title')">
+      <button
+        v-for="tab in managementTabs" :key="tab" type="button" class="btn btn-sm"
+        :class="activeTab === tab ? 'btn-primary' : 'btn-secondary'"
+        :aria-pressed="activeTab === tab" @click="activeTab = tab"
+      >{{ t('admin.proxies.management.' + tab) }}</button>
+    </nav>
+    <MihomoManagement v-if="activeTab !== 'staticPool'" :section="activeTab" />
+    <TablePageLayout v-else>
       <template #filters>
         <div class="flex flex-wrap items-center gap-3">
           <!-- Left: Search + Filters -->
@@ -72,9 +80,6 @@
             >
               <Icon name="trash" size="md" class="mr-2" />
               {{ t('admin.proxies.batchDeleteAction') }}
-            </button>
-            <button @click="openQuickImport" class="btn btn-secondary">
-              {{ t('admin.proxies.quickIpImport') }}
             </button>
             <button @click="showImportData = true" class="btn btn-secondary">
               {{ t('admin.proxies.dataImport') }}
@@ -547,12 +552,18 @@
       <div v-else class="space-y-5">
         <div>
           <label class="input-label">{{ t('admin.proxies.batchInput') }}</label>
+          <div class="mb-1 flex items-center gap-3">
+            <span id="proxy-batch-protocol-label" class="text-sm">{{ t('admin.proxies.defaultImportProtocol') }}</span>
+            <div class="w-32">
+              <Select v-model="batchProtocol" :options="protocolSelectOptions" aria-labelledby="proxy-batch-protocol-label" />
+            </div>
+          </div>
+          <p class="input-hint mb-2">{{ t('admin.proxies.defaultImportProtocolHint') }}</p>
           <textarea
             v-model="batchInput"
             rows="10"
             class="input font-mono text-sm"
             :placeholder="t('admin.proxies.batchInputPlaceholder')"
-            @input="parseBatchInput"
           ></textarea>
           <p class="input-hint mt-2">
             {{ t('admin.proxies.batchInputHint') }}
@@ -984,6 +995,9 @@ import { adminAPI } from '@/api/admin'
 import type { Proxy, ProxyAccountSummary, ProxyProtocol, ProxyQualityCheckResult } from '@/types'
 import type { Column } from '@/components/common/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import MihomoManagement from '@/components/admin/proxy/MihomoManagement.vue'
+import type { MihomoTab } from '@/api/admin/mihomo'
+import { parseProxyBatch } from '@/utils/proxyImport'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -1022,6 +1036,9 @@ const columns = computed<Column[]>(() => [
 ])
 
 // Filter options
+const managementTabs = ['staticPool', 'subscriptions', 'dynamic', 'nodes', 'kernel'] as const
+const activeTab = ref<'staticPool' | MihomoTab>('staticPool')
+
 const protocolOptions = computed(() => [
   { value: '', label: t('admin.proxies.allProtocols') },
   { value: 'http', label: 'HTTP' },
@@ -1120,19 +1137,8 @@ const qualityReport = ref<ProxyQualityCheckResult | null>(null)
 // Batch import state
 const createMode = ref<'standard' | 'batch'>('standard')
 const batchInput = ref('')
-const batchParseResult = reactive({
-  total: 0,
-  valid: 0,
-  invalid: 0,
-  duplicate: 0,
-  proxies: [] as Array<{
-    protocol: ProxyProtocol
-    host: string
-    port: number
-    username: string
-    password: string
-  }>
-})
+const batchProtocol = ref<ProxyProtocol>('http')
+const batchParseResult = computed(() => parseProxyBatch(batchInput.value, batchProtocol.value))
 
 const createForm = reactive({
   name: '',
@@ -1266,11 +1272,6 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   loadProxies()
 }
 
-const openQuickImport = () => {
-  createMode.value = 'batch'
-  showCreateModal.value = true
-}
-
 const closeCreateModal = () => {
   showCreateModal.value = false
   createMode.value = 'standard'
@@ -1286,11 +1287,7 @@ const closeCreateModal = () => {
   createForm.expiry_warn_days = 7
   createPasswordVisible.value = false
   batchInput.value = ''
-  batchParseResult.total = 0
-  batchParseResult.valid = 0
-  batchParseResult.invalid = 0
-  batchParseResult.duplicate = 0
-  batchParseResult.proxies = []
+  batchProtocol.value = 'http'
 }
 
 const handleDataImported = () => {
@@ -1298,83 +1295,13 @@ const handleDataImported = () => {
   loadProxies()
 }
 
-// Parse proxy URL: protocol://user:pass@host:port or protocol://host:port
-// Host may be a domain, IPv4, or bracketed IPv6 ([2001:db8::1]).
-const parseProxyUrl = (
-  line: string
-): {
-  protocol: ProxyProtocol
-  host: string
-  port: number
-  username: string
-  password: string
-} | null => {
-  const trimmed = line.trim()
-  if (!trimmed) return null
-
-  // Regex to parse proxy URL (supports http, https, socks5, socks5h).
-  // Host alternatives: [bracketed-IPv6] | hostname/IPv4 (colon-free, so the
-  // match stops before the final :port).
-  const regex =
-    /^(https?|socks5h?):\/\/(?:([^:@\[\]]+):([^@\[\]]+)@)?(\[[0-9a-f:.]+\]|[^:\[\]]+):(\d+)$/i
-  const match = trimmed.match(regex)
-
-  if (!match) return null
-
-  const [, protocol, username, password, rawHost, port] = match
-  const portNum = parseInt(port, 10)
-
-  if (portNum < 1 || portNum > 65535) return null
-
-  // Strip brackets from IPv6 literals; the backend re-brackets via net.JoinHostPort.
-  const host = rawHost.replace(/^\[|\]$/g, '').trim()
-
-  return {
-    protocol: protocol.toLowerCase() as ProxyProtocol,
-    host,
-    port: portNum,
-    username: username?.trim() || '',
-    password: password?.trim() || ''
-  }
-}
-
-const parseBatchInput = () => {
-  const lines = batchInput.value.split('\n').filter((l) => l.trim())
-  const seen = new Set<string>()
-  const proxies: typeof batchParseResult.proxies = []
-  let invalid = 0
-  let duplicate = 0
-
-  for (const line of lines) {
-    const parsed = parseProxyUrl(line)
-    if (!parsed) {
-      invalid++
-      continue
-    }
-
-    // Check for duplicates (same host:port:username:password)
-    const key = `${parsed.host}:${parsed.port}:${parsed.username}:${parsed.password}`
-    if (seen.has(key)) {
-      duplicate++
-      continue
-    }
-    seen.add(key)
-    proxies.push(parsed)
-  }
-
-  batchParseResult.total = lines.length
-  batchParseResult.valid = proxies.length
-  batchParseResult.invalid = invalid
-  batchParseResult.duplicate = duplicate
-  batchParseResult.proxies = proxies
-}
 
 const handleBatchCreate = async () => {
-  if (batchParseResult.valid === 0) return
+  if (submitting.value || batchParseResult.value.valid === 0) return
 
   submitting.value = true
   try {
-    const result = await adminAPI.proxies.batchCreate(batchParseResult.proxies)
+    const result = await adminAPI.proxies.batchCreate(batchParseResult.value.proxies)
     const created = result.created || 0
     const skipped = result.skipped || 0
 

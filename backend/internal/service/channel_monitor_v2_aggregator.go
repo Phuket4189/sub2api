@@ -42,6 +42,7 @@ type channelMonitorRuntimeSubscriber interface {
 }
 
 type ChannelMonitorV2Aggregator struct {
+	candy      *ChannelMonitorV2CandyService
 	repo       ChannelMonitorV2Repository
 	db         *sql.DB
 	settings   channelMonitorRuntimeReader
@@ -110,6 +111,9 @@ func (s *ChannelMonitorV2Aggregator) Start() {
 			}
 		}
 		go s.loop()
+		if s.candy != nil {
+			go s.candy.runLoop(s.ctx)
+		}
 	})
 }
 

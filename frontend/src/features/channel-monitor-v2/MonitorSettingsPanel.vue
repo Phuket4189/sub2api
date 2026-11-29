@@ -255,6 +255,28 @@
         </div>
       </div>
 
+      <section class="space-y-3 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <header class="flex flex-wrap items-center justify-between gap-3">
+          <h3 class="font-semibold">{{ t('channelMonitorV2.cards.candyTitle') }}</h3>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="!groups.length" @click="addCandyCheck">{{ t('channelMonitorV2.cards.addCheck') }}</button>
+        </header>
+        <label class="block max-w-48"><span class="input-label">{{ t('channelMonitorV2.cards.historyLimit') }}</span>
+          <input v-model.number="draft.candy_history_limit" class="input" type="number" min="15" max="100" />
+        </label>
+        <div v-for="(check, index) in draft.candy_probes" :key="index" class="grid gap-2 rounded-xl border p-3 sm:grid-cols-2 xl:grid-cols-5 dark:border-dark-600">
+          <label><span class="input-label">{{ t('channelMonitorV2.filters.group') }}</span>
+            <select v-model.number="check.group_id" class="input"><option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option></select>
+          </label>
+          <label><span class="input-label">{{ t('channelMonitorV2.filters.model') }}</span><input v-model.trim="check.model" class="input" maxlength="100" /></label>
+          <label><span class="input-label">{{ t('channelMonitorV2.cards.effort') }}</span>
+            <select v-model="check.reasoning_effort" class="input"><option v-for="effort in ['minimal','low','medium','high','xhigh']" :key="effort">{{ effort }}</option></select>
+          </label>
+          <label><span class="input-label">{{ t('channelMonitorV2.cards.interval') }}</span><input v-model.number="check.interval_minutes" class="input" type="number" min="1" max="1440" /></label>
+          <div class="flex items-center gap-2"><Toggle v-model="check.enabled" :aria-label="t('channelMonitorV2.cards.enableCheck')" />
+            <button type="button" class="btn btn-ghost btn-sm" @click="draft.candy_probes?.splice(index, 1)">{{ t('common.remove') }}</button>
+          </div>
+        </div>
+      </section>
       <div class="space-y-2">
         <div class="rounded-2xl border border-primary-200 bg-primary-50/80 px-4 py-3 text-sm text-primary-900 dark:border-primary-800/50 dark:bg-primary-900/20 dark:text-primary-100">
           <template v-if="namedModelCount === 0">
@@ -432,12 +454,20 @@ function normalizeConfig(value: MonitorConfig): MonitorConfig {
   const ignored = value.ignored_error_categories
   return {
     ...value,
+    candy_probes: value.candy_probes || [],
+    candy_history_limit: value.candy_history_limit || 100,
     health_thresholds: { ...defaultThresholds, ...(value.health_thresholds || {}) },
     // Preserve explicit empty arrays from the server (operator cleared all).
     ignored_error_categories: [
       ...(ignored == null ? [...defaultIgnoredErrorCategories] : ignored),
     ].sort(),
   }
+}
+
+function addCandyCheck() {
+  if (!draft.value || !groups.value.length) return
+  const configured = draft.value.candy_probes ?? (draft.value.candy_probes = [])
+  configured.push({group_id: groups.value[0].id, enabled: false, model: '', reasoning_effort: 'medium', interval_minutes: 1})
 }
 
 async function load() {

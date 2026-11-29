@@ -508,7 +508,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	return s.testClaudeTextConnection(c, account, modelID, "")
 }
 
-func (s *AccountTestService) testClaudeTextConnection(c *gin.Context, account *Account, modelID, numericPrompt string) error {
+func (s *AccountTestService) testClaudeTextConnection(c *gin.Context, account *Account, modelID, challengePrompt string) error {
 	ctx := c.Request.Context()
 
 	// Determine the model to use
@@ -567,8 +567,8 @@ func (s *AccountTestService) testClaudeTextConnection(c *gin.Context, account *A
 	c.Writer.Flush()
 
 	var payload map[string]any
-	if numericPrompt != "" {
-		payload = createOpenAIChatCompletionsTestPayload(testModelID, numericPrompt)
+	if challengePrompt != "" {
+		payload = createOpenAIChatCompletionsTestPayload(testModelID, challengePrompt)
 		payload["max_tokens"] = 4096
 	} else {
 		var err error
@@ -588,7 +588,7 @@ func (s *AccountTestService) testClaudeTextConnection(c *gin.Context, account *A
 	}
 
 	// Set common headers
-	if numericPrompt != "" {
+	if challengePrompt != "" {
 		req.GetBody = nil
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -626,8 +626,8 @@ func (s *AccountTestService) testClaudeTextConnection(c *gin.Context, account *A
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		if numericPrompt != "" {
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Numeric probe returned HTTP %d", resp.StatusCode))
+		if challengePrompt != "" {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Text challenge returned HTTP %d", resp.StatusCode))
 		}
 		body, _ := io.ReadAll(resp.Body)
 		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
@@ -640,8 +640,8 @@ func (s *AccountTestService) testClaudeTextConnection(c *gin.Context, account *A
 		return s.sendErrorAndEnd(c, errMsg)
 	}
 
-	if numericPrompt != "" {
-		return s.readClaudeStream(c, io.LimitReader(resp.Body, maxNumericProbeStreamBytes), true)
+	if challengePrompt != "" {
+		return s.readClaudeStream(c, io.LimitReader(resp.Body, maxTextChallengeStreamBytes), true)
 	}
 	// Process SSE stream
 	return s.processClaudeStream(c, resp.Body)
@@ -827,7 +827,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 // testOpenAIAccountConnection tests an OpenAI account's connection
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
 	ctx := c.Request.Context()
-	numericProbe := mode == AccountTestModeNumericProbe
+	textChallenge := mode == AccountTestModeNumericProbe || mode == AccountTestModeIntelligence
 	mode = normalizeAccountTestMode(mode)
 
 	// Default to openai.DefaultTestModel for OpenAI testing
@@ -899,7 +899,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
 		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
-			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, numericProbe)
+			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken, textChallenge)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	} else {
@@ -920,8 +920,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
-	if numericProbe {
+	if textChallenge {
 		payload["input"] = []map[string]string{{"role": "user", "content": prompt}}
+		if effort := c.GetString(channelCandyReasoningEffort); effort != "" {
+			payload["reasoning"] = map[string]string{"effort": effort}
+		}
 		delete(payload, "instructions")
 		if isOAuth {
 			// The Codex Responses endpoint requires the instructions field.
@@ -991,7 +994,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	var resp *http.Response
-	if numericProbe {
+	if textChallenge {
 		// One direct request. Plugins can retry or replace their backing task.
 		req.GetBody = nil
 		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
@@ -1003,11 +1006,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if numericProbe {
+	if textChallenge {
 		if resp.StatusCode != http.StatusOK {
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Numeric probe returned HTTP %d", resp.StatusCode))
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Text challenge returned HTTP %d", resp.StatusCode))
 		}
-		return s.processOpenAIStream(c, io.LimitReader(resp.Body, maxNumericProbeStreamBytes))
+		return s.processOpenAIStream(c, io.LimitReader(resp.Body, maxTextChallengeStreamBytes))
 	}
 
 	if isOAuth && s.accountRepo != nil {
@@ -2175,7 +2178,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	prompt string,
 	normalizedBaseURL string,
 	authToken string,
-	numericProbe bool,
+	textChallenge bool,
 ) error {
 	ctx := c.Request.Context()
 	apiURL := buildOpenAIChatCompletionsURL(normalizedBaseURL)
@@ -2187,8 +2190,11 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	c.Writer.Flush()
 
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
-	if numericProbe {
+	if textChallenge {
 		payload["max_completion_tokens"] = 4096
+		if effort := c.GetString(channelCandyReasoningEffort); effort != "" {
+			payload["reasoning_effort"] = effort
+		}
 	}
 	payloadBytes, _ := json.Marshal(payload)
 
@@ -2199,7 +2205,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Chat Completions request")
 	}
-	if numericProbe {
+	if textChallenge {
 		req.GetBody = nil
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
@@ -2226,8 +2232,8 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		if numericProbe {
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Numeric probe returned HTTP %d", resp.StatusCode))
+		if textChallenge {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Text challenge returned HTTP %d", resp.StatusCode))
 		}
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -2240,10 +2246,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
 	}
 
-	if numericProbe {
-		return s.processOpenAIChatCompletionsStream(c, io.LimitReader(resp.Body, maxNumericProbeStreamBytes))
+	if textChallenge {
+		return s.processOpenAIChatCompletionsStream(c, io.LimitReader(resp.Body, maxTextChallengeStreamBytes), true)
 	}
-	return s.processOpenAIChatCompletionsStream(c, resp.Body)
+	return s.processOpenAIChatCompletionsStream(c, resp.Body, false)
 }
 
 // testOpenAICompactConnection probes native remote compaction v2 (streaming
@@ -2940,6 +2946,13 @@ func (s *AccountTestService) readClaudeStream(c *gin.Context, body io.Reader, re
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
+		case "message_delta":
+			if requireStop {
+				delta, _ := data["delta"].(map[string]any)
+				if reason, _ := delta["stop_reason"].(string); reason != "" && reason != "end_turn" && reason != "stop_sequence" {
+					return s.sendErrorAndEnd(c, "Anthropic ended before completing the text challenge")
+				}
+			}
 		case "message_stop":
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 			return nil
@@ -2957,7 +2970,7 @@ func (s *AccountTestService) readClaudeStream(c *gin.Context, body io.Reader, re
 
 // processOpenAIChatCompletionsStream processes SSE chunks from the
 // OpenAI-compatible Chat Completions API.
-func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, body io.Reader) error {
+func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, body io.Reader, requireStop bool) error {
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
@@ -3025,6 +3038,9 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 				}
 			}
 			if finishReason, ok := choice["finish_reason"].(string); ok && finishReason != "" {
+				if requireStop && finishReason != "stop" {
+					return s.sendErrorAndEnd(c, "Chat Completions ended before completing the text challenge")
+				}
 				seenFinish = true
 			}
 		}
@@ -3380,6 +3396,10 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
 func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
+	return s.RunPlanTest(ctx, accountID, modelID, "connection")
+}
+
+func (s *AccountTestService) RunPlanTest(ctx context.Context, accountID int64, modelID, testKind string) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
 
 	w := httptest.NewRecorder()
@@ -3387,13 +3407,27 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 	ginCtx.Set(accountTestBackgroundKey, true)
 
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	var testErr error
+	switch testKind {
+	case "candy":
+		testErr = s.TestIntelligence(ginCtx, accountID, modelID, "candy")
+	case "connection", "":
+		testErr = s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	default:
+		return nil, fmt.Errorf("unknown scheduled test kind")
+	}
 
 	finishedAt := time.Now()
 	body := w.Body.String()
 	responseText, errMsg := parseTestSSEOutput(body)
 
 	status := "success"
+	if testKind == "candy" && testErr == nil && errMsg == "" && strings.TrimSpace(responseText) != "21" {
+		status, errMsg = "failed", "answer_mismatch"
+		if strings.TrimSpace(responseText) == "" {
+			errMsg = "empty_response"
+		}
+	}
 	if testErr != nil || errMsg != "" {
 		status = "failed"
 		if errMsg == "" && testErr != nil {
@@ -3402,12 +3436,13 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	}
 
 	return &ScheduledTestResult{
-		Status:       status,
-		ResponseText: responseText,
-		ErrorMessage: errMsg,
-		LatencyMs:    finishedAt.Sub(startedAt).Milliseconds(),
-		StartedAt:    startedAt,
-		FinishedAt:   finishedAt,
+		ExecutedModel: modelID,
+		Status:        status,
+		ResponseText:  responseText,
+		ErrorMessage:  errMsg,
+		LatencyMs:     finishedAt.Sub(startedAt).Milliseconds(),
+		StartedAt:     startedAt,
+		FinishedAt:    finishedAt,
 	}, nil
 }
 

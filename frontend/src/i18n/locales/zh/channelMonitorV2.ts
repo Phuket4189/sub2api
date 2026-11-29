@@ -2,6 +2,17 @@
 export default {
   channelMonitorV2: {
     title: '渠道监控',
+    cards: {
+      details: '详细数据', overview: '分组概览', passive: 'V2 被动用量 · 缓存率与可用率',
+      availability: '可用率', multiplier: '分组倍率 {value}x', windows: '近 18 个时间段',
+      refresh: '{seconds}s 后刷新', candyTitle: '降智状态', disabled: '未开启检测',
+      noChecks: '该分组尚未开启降智检测，可由管理员在渠道监控中配置。',
+      addCheck: '添加分组检测', historyLimit: '显示最近检测次数', interval: '检测间隔（分钟）', effort: '推理强度', enableCheck: '启用检测',
+      cadence: '每 {minutes} 分钟检测 · 近 24 小时 · 最近 {limit} 次检测',
+      legend: '21 绿 · 其他黄 · 检测失败红 · 未检测灰',
+      state: { healthy: '正常', warning: '需关注', critical: '异常', unknown: '样本不足' },
+      verdict: { correct: '正常', incorrect: '答案不符', error: '检测失败', unknown: '未检测', stale: '未近期检测' },
+    },
     updating: '正在更新数据',
     updatedTo: '更新至 {time}',
     partialCoverage: '部分历史覆盖',

@@ -1,7 +1,7 @@
 <template>
   <BaseDialog
     :show="show"
-    :title="t('admin.accounts.testAccountConnection')"
+    :title="t('admin.accounts.testModal.title')"
     width="normal"
     @close="handleClose"
   >
@@ -43,16 +43,16 @@
 
       <div v-if="canUseNumericProbe" class="flex flex-wrap gap-2" role="group" :aria-label="t('admin.accounts.numericProbe.method')">
         <button
-          v-for="method in ['connection', 'probe'] as const"
-          :key="method"
+          v-for="method in testMethods"
+          :key="method.id"
           type="button"
           class="btn btn-sm"
-          :class="testMethod === method ? 'btn-primary' : 'btn-secondary'"
-          :aria-pressed="testMethod === method"
-          :disabled="status === 'connecting' || probeRunning"
-          @click="testMethod = method"
+          :class="testMethod === method.id ? 'btn-primary' : 'btn-secondary'"
+          :aria-pressed="testMethod === method.id"
+          :disabled="status === 'connecting' || panelRunning"
+          @click="testMethod = method.id"
         >
-          {{ t(method === 'probe' ? 'admin.accounts.numericProbe.title' : 'admin.accounts.numericProbe.connection') }}
+          {{ t(method.label) }}
         </button>
       </div>
       <AccountNumericProbe
@@ -62,7 +62,16 @@
         :account="account"
         :models="availableModels"
         :loading="loadingModels"
-        @running="probeRunning = $event"
+        @running="panelRunning = $event"
+      />
+      <AccountIntelligenceTest
+        v-if="show && canUseNumericProbe && testMethod === 'intelligence' && account"
+        :key="account.id"
+        ref="intelligencePanel"
+        :account="account"
+        :models="textModels"
+        :loading="loadingModels"
+        @running="panelRunning = $event"
       />
       <template v-if="!canUseNumericProbe || testMethod === 'connection'">
       <!-- Grok: mode first, then optional model / mode params -->
@@ -394,6 +403,8 @@
 import { computed, ref, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import AccountIntelligenceTest from './AccountIntelligenceTest.vue'
+import { isIntelligenceTextModel, supportsAccountIntelligence } from '@/utils/accountIntelligence'
 import AccountNumericProbe from './AccountNumericProbe.vue'
 import Select from '@/components/common/Select.vue'
 import TextArea from '@/components/common/TextArea.vue'
@@ -427,22 +438,26 @@ const emit = defineEmits<{
 }>()
 
 const terminalRef = ref<HTMLElement | null>(null)
-const testMethod = ref<'connection' | 'probe'>('connection')
+type TestMethod = 'connection' | 'intelligence' | 'probe'
+const testMethod = ref<TestMethod>('connection')
 const probePanel = ref<InstanceType<typeof AccountNumericProbe> | null>(null)
-const probeRunning = ref(false)
-const canUseNumericProbe = computed(() => {
-  const account = props.account
-  if (!account || account.parent_account_id != null || account.extra?.synthetic_ui_test === true) return false
-  if (account.platform === 'anthropic') return account.type === 'apikey'
-  return account.platform === 'openai' && (account.type === 'apikey' || (
-    account.type === 'oauth' && String(account.credentials?.auth_mode ?? '').trim().toLowerCase() !== 'agentidentity'
-  ))
-})
+const intelligencePanel = ref<InstanceType<typeof AccountIntelligenceTest> | null>(null)
+const panelRunning = ref(false)
+const canUseNumericProbe = computed(() => supportsAccountIntelligence(props.account))
 const status = ref<'idle' | 'connecting' | 'success' | 'error'>('idle')
 const outputLines = ref<OutputLine[]>([])
 const streamingContent = ref('')
 const errorMessage = ref('')
 const availableModels = ref<ClaudeModel[]>([])
+const textModels = computed(() => availableModels.value.filter(isIntelligenceTextModel))
+const testMethods = computed(() => {
+  const methods: { id: TestMethod; label: string }[] = [
+    { id: 'connection', label: 'admin.accounts.numericProbe.connection' }
+  ]
+  if (textModels.value.length) methods.push({ id: 'intelligence', label: 'admin.accounts.testModal.methodIntelligence' })
+  methods.push({ id: 'probe', label: 'admin.accounts.numericProbe.title' })
+  return methods
+})
 const selectedModelId = ref('')
 const testPrompt = ref('')
 const loadingModels = ref(false)
@@ -776,7 +791,7 @@ watch(
   async ([newVal]) => {
     if (newVal && props.account) {
       testMethod.value = 'connection'
-      probeRunning.value = false
+      panelRunning.value = false
       testPrompt.value = ''
       testMode.value = 'default'
       grokTestMode.value = 'text'
@@ -846,6 +861,7 @@ const resetState = () => {
 
 const handleClose = () => {
   probePanel.value?.cancel()
+  intelligencePanel.value?.cancel()
   abortStream()
   emit('close')
 }
