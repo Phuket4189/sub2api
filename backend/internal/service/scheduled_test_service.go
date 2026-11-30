@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -14,6 +15,8 @@ var scheduledTestCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom 
 type ScheduledTestService struct {
 	planRepo   ScheduledTestPlanRepository
 	resultRepo ScheduledTestResultRepository
+	// showcase copies successful Pelican HTML results to the user gallery; nil disables it.
+	showcase *PelicanShowcaseService
 }
 
 // NewScheduledTestService creates a new ScheduledTestService.
@@ -29,15 +32,9 @@ func NewScheduledTestService(
 
 // CreatePlan validates the cron expression, computes next_run_at, and persists the plan.
 func (s *ScheduledTestService) CreatePlan(ctx context.Context, plan *ScheduledTestPlan) (*ScheduledTestPlan, error) {
-	if plan.TestKind == "" {
-		plan.TestKind = "connection"
-	}
-	if err := validatePlanKind(plan); err != nil {
-		return nil, err
-	}
-	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
+	nextRun, err := nextPlanRun(plan, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("invalid cron expression: %w", err)
+		return nil, fmt.Errorf("invalid test schedule: %w", err)
 	}
 	plan.NextRunAt = &nextRun
 
@@ -60,42 +57,13 @@ func (s *ScheduledTestService) ListPlansByAccount(ctx context.Context, accountID
 
 // UpdatePlan validates cron and updates the plan.
 func (s *ScheduledTestService) UpdatePlan(ctx context.Context, plan *ScheduledTestPlan) (*ScheduledTestPlan, error) {
-	if err := validatePlanKind(plan); err != nil {
-		return nil, err
-	}
-	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
+	nextRun, err := nextPlanRun(plan, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("invalid cron expression: %w", err)
+		return nil, fmt.Errorf("invalid test schedule: %w", err)
 	}
 	plan.NextRunAt = &nextRun
 
 	return s.planRepo.Update(ctx, plan)
-}
-
-func validatePlanKind(plan *ScheduledTestPlan) error {
-	switch plan.TestKind {
-	case "", "connection":
-	case "candy":
-		if !textChallengeModelID.MatchString(plan.ModelID) {
-			return fmt.Errorf("select a text model for the candy test")
-		}
-		plan.AutoRecover = false
-	default:
-		return fmt.Errorf("unsupported scheduled test kind")
-	}
-	return nil
-}
-
-func (s *ScheduledTestService) SaveManualCandy(ctx context.Context, accountID int64, model string, result *ScheduledTestResult) error {
-	id, err := s.planRepo.ManualCandyPlan(ctx, accountID, model)
-	if err != nil {
-		return err
-	}
-	return s.SaveResult(ctx, id, 100, result)
-}
-
-func (s *ScheduledTestService) CandyHistory(ctx context.Context, accountID int64) ([]CandyHistoryRow, error) {
-	return s.resultRepo.ListCandyHistory(ctx, accountID)
 }
 
 // DeletePlan removes a plan and its results (via CASCADE).
@@ -104,19 +72,21 @@ func (s *ScheduledTestService) DeletePlan(ctx context.Context, id int64) error {
 }
 
 // ListResults returns the most recent results for a plan.
-func (s *ScheduledTestService) ListResults(ctx context.Context, planID int64, limit int) ([]*ScheduledTestResult, error) {
+func (s *ScheduledTestService) ListResults(ctx context.Context, planID int64, limit int, includeContent ...bool) ([]*ScheduledTestResult, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	return s.resultRepo.ListByPlanID(ctx, planID, limit)
+	return s.resultRepo.ListByPlanID(ctx, planID, limit, includeContent...)
 }
 
 // SaveResult inserts a result and prunes old entries beyond maxResults.
 func (s *ScheduledTestService) SaveResult(ctx context.Context, planID int64, maxResults int, result *ScheduledTestResult) error {
 	result.PlanID = planID
-	if _, err := s.resultRepo.Create(ctx, result); err != nil {
+	saved, err := s.resultRepo.Create(ctx, result)
+	if err != nil {
 		return err
 	}
+	s.showcase.PublishScheduledResult(ctx, saved)
 	return s.resultRepo.PruneOldResults(ctx, planID, maxResults)
 }
 
@@ -126,4 +96,52 @@ func computeNextRun(cronExpr string, from time.Time) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return sched.Next(from), nil
+}
+
+func nextPlanRun(plan *ScheduledTestPlan, now time.Time) (time.Time, error) {
+	if cfg := plan.PelicanConfig; cfg != nil {
+		if strings.TrimSpace(cfg.Prompt) == "" || len(cfg.Prompt) > 32000 || strings.TrimSpace(plan.ModelID) == "" || len(plan.ModelID) > 100 {
+			return time.Time{}, fmt.Errorf("pelican prompt and model are required (maximum 32000/100 bytes)")
+		}
+		if err := validateQualityPolicy(plan); err != nil {
+			return time.Time{}, err
+		}
+		if cfg.QuestionKind != "" && cfg.QuestionKind != "pelican" && cfg.QuestionKind != "candy" {
+			return time.Time{}, fmt.Errorf("invalid question kind")
+		}
+		if cfg.ParallelCount < 1 || cfg.ParallelCount > 8 {
+			return time.Time{}, fmt.Errorf("parallel count must be 1–8")
+		}
+		if normalizePelicanReasoningEffort(cfg.ReasoningEffort) == "" {
+			return time.Time{}, fmt.Errorf("invalid reasoning effort")
+		}
+		if plan.MaxResults == 0 {
+			plan.MaxResults = 100
+		}
+		if plan.MaxResults < 1 || plan.MaxResults > 200 {
+			return time.Time{}, fmt.Errorf("pelican history retention must be 1–200 results")
+		}
+		cfg.ModelID = plan.ModelID
+	}
+	return computeNextRun(plan.CronExpression, now)
+}
+
+func (s *ScheduledTestService) GetResult(ctx context.Context, planID, resultID int64) (*ScheduledTestResult, error) {
+	return s.resultRepo.GetResult(ctx, planID, resultID)
+}
+
+func (s *ScheduledTestService) ListPelicanHistory(ctx context.Context, beforeID int64, limit int) (*PelicanHistoryPage, error) {
+	if limit < 1 || limit > 100 {
+		limit = 100
+	}
+	items, err := s.resultRepo.ListPelicanHistory(ctx, beforeID, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	page := &PelicanHistoryPage{Items: items}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		page.NextCursor = items[limit-1].ID
+	}
+	return page, nil
 }

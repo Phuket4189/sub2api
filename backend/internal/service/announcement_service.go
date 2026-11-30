@@ -103,6 +103,9 @@ func (s *AnnouncementService) Create(ctx context.Context, input *CreateAnnouncem
 	if notifyMode == "" {
 		notifyMode = AnnouncementNotifyModeSilent
 	}
+	if targeting.Advertisement != nil && targeting.Advertisement.Enabled {
+		notifyMode = AnnouncementNotifyModeSilent
+	}
 	if !isValidAnnouncementNotifyMode(notifyMode) {
 		return nil, ErrAnnouncementInvalidNotifyMode
 	}
@@ -172,18 +175,23 @@ func (s *AnnouncementService) Update(ctx context.Context, id int64, input *Updat
 
 	if input.NotifyMode != nil {
 		notifyMode := strings.TrimSpace(*input.NotifyMode)
-		if !isValidAnnouncementNotifyMode(notifyMode) {
-			return nil, ErrAnnouncementInvalidNotifyMode
-		}
 		a.NotifyMode = notifyMode
 	}
 
+	target := a.Targeting
 	if input.Targeting != nil {
-		targeting, err := domain.AnnouncementTargeting(*input.Targeting).NormalizeAndValidate()
-		if err != nil {
-			return nil, err
-		}
-		a.Targeting = targeting
+		target = *input.Targeting
+	}
+	targeting, err := domain.AnnouncementTargeting(target).NormalizeAndValidate()
+	if err != nil {
+		return nil, err
+	}
+	a.Targeting = targeting
+	if targeting.Advertisement != nil && targeting.Advertisement.Enabled {
+		a.NotifyMode = AnnouncementNotifyModeSilent
+	}
+	if input.NotifyMode != nil && !isValidAnnouncementNotifyMode(a.NotifyMode) {
+		return nil, ErrAnnouncementInvalidNotifyMode
 	}
 
 	if input.StartsAt != nil {

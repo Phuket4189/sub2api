@@ -1,6 +1,18 @@
 package service
 
-import "net/http"
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync/atomic"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+)
+
+func (s *OpenAIGatewayService) SetNativeExcelService(service *NativeExcelService) {
+	s.nativeExcel = service
+}
 
 func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 	s.pluginManager = manager
@@ -9,13 +21,37 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	if s.pluginManager != nil {
-		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
-		if handled {
+	request = WithAccountTrafficRequest(request, account)
+	return accountTrafficController(s.httpUpstream).DoHTTP(request, func(controlled *http.Request) (*http.Response, error) {
+		return s.doOpenAIUpstreamWithoutTraffic(controlled, proxyURL, account)
+	})
+}
+func (s *OpenAIGatewayService) doOpenAIUpstreamWithoutTraffic(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if err := ValidateOpenAIOAuthTransportConfiguration(account); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAIOAuthFirefoxUTLSEnabled() {
+		return doOpenAIFirefoxUpstream(s.httpUpstream, s.cfg, request, proxyURL, account)
+	}
+	if s.nativeExcel != nil {
+		if response, handled, err := s.nativeExcel.RoundTrip(request.Context(), request, account, NativeExcelOriginalPath(request.Context()), ""); handled {
 			return response, err
 		}
 	}
-	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	profile, err := resolveMode1TLSProfile(account)
+	if err != nil {
+		return nil, err
+	}
+	if profile != nil && (s.cfg == nil || s.cfg.Gateway.TLSFingerprint.Enabled) && (s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account)) {
+		return s.httpUpstream.DoWithTLS(WithAccountTrafficRequest(request, account), proxyURL, account.ID, account.Mode1EffectiveConcurrency(), profile)
+	}
+	if s.pluginManager != nil {
+		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
+		if handled {
+			return captureIntelligentResponse(request, response), err
+		}
+	}
+	return s.httpUpstream.Do(WithAccountTrafficRequest(request, account), proxyURL, account.ID, account.Mode1EffectiveConcurrency())
 }
 
 // doOpenAIAccountTestUpstream 让 OpenAI OAuth 账号测试与真实转发使用同一插件路径。
@@ -26,20 +62,69 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 	account *Account,
 	useTLSFallback bool,
 ) (*http.Response, error) {
+	request = WithAccountTrafficRequest(request, account)
+	return accountTrafficController(s.httpUpstream).DoHTTP(request, func(controlled *http.Request) (*http.Response, error) {
+		return s.doOpenAIAccountTestUpstreamWithoutTraffic(controlled, proxyURL, account, useTLSFallback)
+	})
+}
+func (s *AccountTestService) doOpenAIAccountTestUpstreamWithoutTraffic(request *http.Request, proxyURL string, account *Account, useTLSFallback bool) (*http.Response, error) {
+	if err := ValidateOpenAIOAuthTransportConfiguration(account); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAIOAuthFirefoxUTLSEnabled() {
+		return doOpenAIFirefoxUpstream(s.httpUpstream, s.cfg, request, proxyURL, account)
+	}
+	profile, err := resolveMode1TLSProfile(account)
+	if err != nil {
+		return nil, err
+	}
+	if profile != nil && (s.cfg == nil || s.cfg.Gateway.TLSFingerprint.Enabled) && (s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account)) {
+		return s.httpUpstream.DoWithTLS(WithAccountTrafficRequest(request, account), proxyURL, account.ID, account.Mode1EffectiveConcurrency(), profile)
+	}
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
 		if handled {
-			return response, err
+			return captureIntelligentResponse(request, response), err
 		}
 	}
-	if useTLSFallback {
+	if useTLSFallback && !isMode1ProtectionEnabled(account) {
 		return s.httpUpstream.DoWithTLS(
-			request,
+			WithAccountTrafficRequest(request, account),
 			proxyURL,
 			account.ID,
 			account.Concurrency,
 			s.tlsFPProfileService.ResolveTLSProfile(account),
 		)
 	}
-	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	return s.httpUpstream.Do(WithAccountTrafficRequest(request, account), proxyURL, account.ID, account.Mode1EffectiveConcurrency())
+}
+
+// An observer records dispatch evidence, rather than inferring a TLS template
+// from the account setting or from the absence of a WebSocket result.
+type openAIFirefoxDispatchKey struct{}
+type openAIFirefoxDispatch struct{ used atomic.Bool }
+
+func observeOpenAIFirefoxDispatch(ctx context.Context) (context.Context, *openAIFirefoxDispatch) {
+	evidence := &openAIFirefoxDispatch{}
+	return context.WithValue(ctx, openAIFirefoxDispatchKey{}, evidence), evidence
+}
+
+// Explicit Firefox selection owns outbound dispatch ahead of plugin/Excel and
+// identity-policy TLS settings. A disabled or missing transport never falls
+// back to a different fingerprint.
+func doOpenAIFirefoxUpstream(upstream HTTPUpstream, cfg *config.Config, request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if cfg != nil && !cfg.Gateway.TLSFingerprint.Enabled {
+		return nil, errors.New("Firefox120 upstream requires gateway.tls_fingerprint.enabled")
+	}
+	profile := tlsfingerprint.BuiltinProfile("firefox120")
+	if upstream == nil || profile == nil {
+		return nil, errors.New("Firefox120 upstream transport is unavailable")
+	}
+	response, err := upstream.DoWithTLS(WithAccountTrafficRequest(request, account), proxyURL, account.ID, account.Mode1EffectiveConcurrency(), profile)
+	if err == nil && response != nil {
+		if evidence, ok := request.Context().Value(openAIFirefoxDispatchKey{}).(*openAIFirefoxDispatch); ok {
+			evidence.used.Store(true)
+		}
+	}
+	return response, err
 }

@@ -65,6 +65,8 @@ const (
 // 不再续期，所以最长持有时间受 TTL 约束（计费任务卡死时预留自动过期）。
 // 所有方法对 nil 接收者安全。
 type InflightReservation struct {
+	trialRelease    func()
+	trialHasBilling atomic.Bool
 	// cache 为 nil 表示未登记余额维度的预留。
 	cache     InflightBalanceReservationCache
 	userID    int64
@@ -97,6 +99,9 @@ func (r *InflightReservation) Acquire() func() {
 	if r == nil {
 		return noopRelease
 	}
+	if r.trialRelease != nil {
+		r.trialHasBilling.Store(true)
+	}
 	for {
 		cur := r.refs.Load()
 		if cur <= 0 {
@@ -128,6 +133,9 @@ func (r *InflightReservation) Release() {
 	}
 	r.stopRenewal()
 	r.releaseOnce.Do(func() {
+		if r.trialRelease != nil && !r.trialHasBilling.Load() {
+			r.trialRelease()
+		}
 		r.refs.Store(0)
 		relCtx, relCancel := context.WithTimeout(context.Background(), inflightReservationReleaseTimeout)
 		defer relCancel()
@@ -254,6 +262,19 @@ func (s *BillingCacheService) ReserveInflightBalance(ctx context.Context, user *
 // 开关关闭 / 简易模式 / 订阅模式 / estimate <= 0 / 缓存不支持 / 余额读取失败 / Redis 执行失败。
 // 仅当 Redis 明确判定 缓存余额 - 在途合计 < estimate（且已有在途请求）时返回 ErrInsufficientBalance。
 func (s *BillingCacheService) ReserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64) (*InflightReservation, error) {
+	if trial := GachaTrialRequestFromContext(ctx); trial != nil {
+		if trial.Service == nil || estimate <= 0 || math.IsNaN(estimate) || math.IsInf(estimate, 0) {
+			return nil, ErrBillingServiceUnavailable
+		}
+		release, err := trial.Service.ReserveTrialCost(ctx, trial.KeyID, trial.LeaseID, estimate)
+		if err != nil {
+			return nil, err
+		}
+		trial.notifyStarted()
+		result := &InflightReservation{trialRelease: release}
+		result.refs.Store(1)
+		return result, nil
+	}
 	return s.reserveInflight(ctx, user, group, subscription, estimate, true, true)
 }
 
@@ -369,10 +390,11 @@ const (
 
 // InflightEstimateRequest 单请求估算输入。
 type InflightEstimateRequest struct {
-	Model     string
-	BodyBytes int
-	MaxTokens int
-	Kind      InflightEstimateKind
+	TrialStrict bool
+	Model       string
+	BodyBytes   int
+	MaxTokens   int
+	Kind        InflightEstimateKind
 	// Units 按次/按张数量（<=0 视为 1）。
 	Units int
 	// SearchCalls 叠加的搜索次数（按分组 search_price_per_1k 计）。
@@ -494,7 +516,7 @@ func (d inflightEstimateDeps) rates(ctx context.Context, apiKey *APIKey) (text, 
 		rate = d.cfg.Default.RateMultiplier
 	}
 	if apiKey != nil && apiKey.GroupID != nil && apiKey.Group != nil {
-		rate = apiKey.Group.RateMultiplier
+		rate = apiKey.Group.EffectiveRateMultiplier()
 		if d.userGroupRate != nil && apiKey.User != nil {
 			rate = d.userGroupRate(ctx, apiKey.User.ID, *apiKey.GroupID, rate)
 		}
@@ -541,6 +563,10 @@ func validCost(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v
 // estimateOne 估算单个候选计费模型（未乘倍率的 token 部分与按次部分分开返回，便于套用不同倍率）。
 func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, model string, req InflightEstimateRequest, textRate, imageRate float64) float64 {
 	cfg := inflightReservationCfg(d.cfg)
+	if req.TrialStrict {
+		cfg.MaxInputTokens = 0
+		cfg.MaxOutputTokens = 0
+	}
 	units := req.Units
 	if units <= 0 {
 		units = 1
@@ -554,6 +580,9 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 		}
 		resolved = d.resolver.Resolve(ctx, in)
 	}
+	if req.TrialStrict && resolved != nil && (resolved.Mode == BillingModeImage || resolved.Mode == BillingModeVideo) {
+		return 0
+	}
 
 	inputTokens, outputTokens := tokenCounts(cfg, req.BodyBytes, req.MaxTokens)
 	tokenCost := func() float64 {
@@ -566,6 +595,16 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 		}
 		if pricing == nil {
 			return 0
+		}
+		if req.TrialStrict {
+			cost := trialConservativeTokenCost(pricing, inputTokens, outputTokens)
+			if resolved != nil {
+				for _, interval := range resolved.Intervals {
+					p := intervalToModelPricing(&interval, resolved.BasePricing, resolved.channelPricing)
+					cost = math.Max(cost, trialConservativeTokenCost(p, inputTokens, outputTokens))
+				}
+			}
+			return cost * textRate
 		}
 		return (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*pricing.OutputPricePerToken) * textRate
 	}
@@ -649,6 +688,17 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 		return 0, true
 	}
 	primary, fallbacks, upstreamInput := inflightBillingModelCandidates(ctx, d, apiKey, req.Model)
+	if req.TrialStrict {
+		models := append(append(append([]string{}, primary...), fallbacks...), upstreamInput)
+		if d.accountMappedModels != nil {
+			models = append(models, d.accountMappedModels(ctx, apiKey, upstreamInput)...)
+		}
+		for _, model := range models {
+			if !GachaTrialTextModel(model) {
+				return 0, false
+			}
+		}
+	}
 	bestOf := func(models []string) float64 {
 		best := 0.0
 		for _, m := range models {
@@ -659,6 +709,12 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 		return best
 	}
 	best := bestOf(primary)
+	if req.TrialStrict {
+		best = math.Max(best, bestOf(fallbacks))
+		if d.accountMappedModels != nil {
+			best = math.Max(best, bestOf(d.accountMappedModels(ctx, apiKey, upstreamInput)))
+		}
+	}
 	// composite 分组：计费侧除非别名有显式渠道价，否则按实际转发的具体模型计费；
 	// 别名本身可能命中家族模糊价（低估），因此与候选具体模型一起取最高。
 	composite := apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite

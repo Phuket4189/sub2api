@@ -22,7 +22,7 @@ import (
 // ForwardAsChatCompletions serves OpenAI Chat Completions clients through
 // Gemini accounts. It keeps the client-facing response in Chat Completions
 // format while routing the upstream call through Gemini native endpoints.
-func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
+func (s *GeminiMessagesCompatService) forwardChatGroupFallbackInner(
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
@@ -143,8 +143,11 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.httpUpstream.Do(WithAccountTrafficRequest(upstreamReq, account), proxyURL, account.ID, account.Concurrency)
 		if err != nil {
+			if local := AccountTrafficFailover(err); local != nil {
+				return nil, local
+			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 

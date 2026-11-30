@@ -117,6 +117,27 @@ func buildGrokMediaURL(account *Account, cfg *config.Config, endpoint GrokMediaE
 		return "", err
 	}
 	baseURL := account.GetGrokMediaBaseURL()
+	if usesOpenAIVideoProtocol(account) && (endpoint == GrokMediaEndpointVideosGenerations || endpoint.IsVideoLookupRequest()) {
+		base, err := validator(baseURL)
+		if err != nil {
+			return "", err
+		}
+		base = strings.TrimRight(base, "/")
+		if !strings.HasSuffix(base, "/v1") {
+			base += "/v1"
+		}
+		base += "/videos"
+		if endpoint.IsVideoLookupRequest() {
+			if err := validateUpstreamPathSegment("video task ID", requestID); err != nil || requestID == "" {
+				return "", fmt.Errorf("invalid video task ID")
+			}
+			base += "/" + requestID
+			if endpoint == GrokMediaEndpointVideoContent {
+				base += "/content"
+			}
+		}
+		return base, nil
+	}
 	switch endpoint {
 	case GrokMediaEndpointImagesGenerations:
 		return xai.BuildImagesGenerationsURLWithValidator(baseURL, validator)

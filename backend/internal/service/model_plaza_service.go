@@ -22,6 +22,7 @@ type PlazaOfficialPricing struct {
 
 // PlazaModel 模型广场中单个模型条目：按实收口径合成的展示定价 + 官方参考价。
 type PlazaModel struct {
+	VideoPrices     map[string]float64
 	Name            string
 	Platform        string
 	Pricing         *ChannelModelPricing
@@ -38,18 +39,20 @@ type PlazaModel struct {
 // 支持模型（普通分组按分组平台隔离，Composite 分组展开关联渠道已配置的
 // 具体平台），与「可用渠道」页口径一致。
 type PlazaGroup struct {
-	ID                 int64
-	Name               string
-	Description        string
-	I18n               GroupI18n
-	Platform           string
-	SubscriptionType   string
-	RateMultiplier     float64
-	PeakRateEnabled    bool
-	PeakStart          string
-	PeakEnd            string
-	PeakRateMultiplier float64
-	IsExclusive        bool
+	StandardRateMultiplier float64
+	PricingOffer           *GroupPriceOffer
+	ID                     int64
+	Name                   string
+	Description            string
+	I18n                   GroupI18n
+	Platform               string
+	SubscriptionType       string
+	RateMultiplier         float64
+	PeakRateEnabled        bool
+	PeakStart              string
+	PeakEnd                string
+	PeakRateMultiplier     float64
+	IsExclusive            bool
 	// 图片按次实付倍率：ImageRateIndependent 为 true 时，图片计费模型的实付
 	// = 档位价 × ImageRateMultiplier，不乘分组/用户专属倍率（与计费口径一致）。
 	ImageRateIndependent bool
@@ -67,6 +70,7 @@ type PlazaGroup struct {
 // 模型枚举来自渠道配置；token 模型的展示单价与阶梯由 BillingService 的阶梯表
 // 查询给出（与扣费走同一条解析链与计费函数），图片/按次模型沿用渠道/分组档位价。
 type ModelPlazaService struct {
+	gatewayService *GatewayService
 	channelRepo    ChannelRepository
 	groupRepo      GroupRepository
 	pricingService *PricingService
@@ -81,8 +85,10 @@ func NewModelPlazaService(
 	pricingService *PricingService,
 	billingService *BillingService,
 	resolver *ModelPricingResolver,
+	gatewayService *GatewayService,
 ) *ModelPlazaService {
 	return &ModelPlazaService{
+		gatewayService: gatewayService,
 		channelRepo:    channelRepo,
 		groupRepo:      groupRepo,
 		pricingService: pricingService,
@@ -130,7 +136,9 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			I18n:                      g.I18n,
 			Platform:                  g.Platform,
 			SubscriptionType:          g.SubscriptionType,
-			RateMultiplier:            g.RateMultiplier,
+			RateMultiplier:            g.EffectiveRateMultiplier(),
+			StandardRateMultiplier:    GroupStandardRate(g.ID, g.RateMultiplier),
+			PricingOffer:              GetGroupPriceOffer(g.ID),
 			PeakRateEnabled:           g.PeakRateEnabled,
 			PeakStart:                 g.PeakStart,
 			PeakEnd:                   g.PeakEnd,
@@ -198,6 +206,21 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		}
 	}
 
+	// Direct-account deployments have no channel records. Enumerate their models
+	// without creating billing channels or changing group configuration.
+	for _, gid := range order {
+		pg := byGroup[gid]
+		if len(pg.Models) != 0 {
+			continue
+		}
+		g := groupEnt[gid]
+		var discovered []string
+		if s.gatewayService != nil {
+			discovered = s.gatewayService.GetAvailableModels(ctx, &g.ID, g.Platform)
+		}
+		pg.Models = directPlazaModels(g, discovered, s.pricingService, s.gatewayService != nil)
+	}
+
 	officialMemo := make(map[string]*PlazaOfficialPricing)
 	out := make([]PlazaGroup, 0, len(order))
 	for _, gid := range order {
@@ -220,10 +243,10 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].RateMultiplier != out[j].RateMultiplier {
-			return out[i].RateMultiplier < out[j].RateMultiplier
+		if groupEnt[out[i].ID].SortOrder != groupEnt[out[j].ID].SortOrder {
+			return groupEnt[out[i].ID].SortOrder < groupEnt[out[j].ID].SortOrder
 		}
-		return out[i].Name < out[j].Name
+		return out[i].ID < out[j].ID
 	})
 	return out, nil
 }
@@ -232,6 +255,13 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 // token 模型取计费阶梯表（单价与档位均由真实计费函数得出），
 // 图片/按次模型（或阶梯表不可用时）沿用渠道定价与分组图片档位价。
 func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaModel, g *Group) {
+	if tiers := NormalizeVideoModelPrices(g.VideoModelPrices)[strings.ToLower(m.Name)]; len(tiers) > 0 {
+		m.VideoPrices = tiers
+		m.Pricing = &ChannelModelPricing{BillingMode: BillingModeVideo}
+		return
+	}
+
+	defer func() { m.Pricing = phuketDisplayReasoningPricing(m.Name, m.Pricing) }()
 	if groupPricing := matchGroupModelPricing(g, m.Name); groupPricing != nil {
 		m.Pricing = groupPricing
 		// 分组模型级固定价就是实收价，不能再被分组图片兜底档位覆盖。
@@ -371,7 +401,7 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 		}
 		result.CacheWrite12hPrice = mp.CacheCreation12hPricePerToken
 		if s.resolver != nil {
-			sched, schedErr := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{Model: modelName})
+			sched, schedErr := s.billingService.ResolveContextPricingSchedule(ctx, NewModelPricingResolver(nil, s.billingService), ContextPricingScheduleInput{Model: modelName})
 			if schedErr == nil && sched != nil && len(sched.Tiers) > 1 {
 				result.Intervals = plazaIntervalsFromTiers(sched.Tiers)
 			}

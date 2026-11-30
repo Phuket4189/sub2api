@@ -90,6 +90,18 @@ func (s *SettingService) IsAffiliateEnabled(ctx context.Context) bool {
 	return value == "true"
 }
 
+// IsLeaderboardEnabled 检查排行榜与赛季等级是否开启（默认关闭，读取失败按关闭处理）。
+func (s *SettingService) IsLeaderboardEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return false
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyLeaderboardEnabled)
+	if err != nil {
+		return false
+	}
+	return value == "true"
+}
+
 // IsAffiliateAdminRechargeEnabled reports whether admin balance
 // deposits should participate in the affiliate rebate program.
 func (s *SettingService) IsAffiliateAdminRechargeEnabled(ctx context.Context) bool {

@@ -86,6 +86,11 @@ func (s *OpenAIGatewayService) BeginOpenAIWSIngressSessionPreemptionWithClient(
 	if state, _ := ctx.Value(openAIWSSessionPreemptContextKey{}).(*openAIWSSessionPreemptState); state != nil {
 		return ctx, func() {}, true
 	}
+	if account.IsOpenAIOAuthFirefoxUTLSEnabled() {
+		// HTTP bridge sessions own their replay state independently. A new
+		// client connection must not cancel another in-flight HTTP request.
+		return ctx, func() {}, false
+	}
 	var notifyPreempted func()
 	if clientConn != nil {
 		notifyPreempted = func() {

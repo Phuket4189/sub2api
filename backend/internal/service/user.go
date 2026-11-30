@@ -7,22 +7,23 @@ import (
 )
 
 type User struct {
-	ID             int64
-	Email          string
-	Username       string
-	Notes          string
-	AvatarURL      string
-	AvatarSource   string
-	AvatarMIME     string
-	AvatarByteSize int
-	AvatarSHA256   string
-	PasswordHash   string
-	Role           string
-	Balance        float64
-	FrozenBalance  float64
-	Concurrency    int
-	Status         string
-	AllowedGroups  []int64
+	ID               int64
+	Email            string
+	Username         string
+	Notes            string
+	AvatarURL        string
+	AvatarSource     string
+	AvatarMIME       string
+	AvatarByteSize   int
+	AvatarSHA256     string
+	PasswordHash     string
+	Role             string
+	Balance          float64
+	FrozenBalance    float64
+	Concurrency      int
+	Status           string
+	AllowedGroups    []int64
+	ObserverGroupIDs []int64
 	// RestrictPublicGroups narrows the public groups this user may bind to the
 	// ones listed in AllowedGroups. False keeps the default, where every public
 	// group is bindable.
@@ -67,12 +68,23 @@ type User struct {
 	// 等于当前分组且 UserGroupRPMOverride 为 nil 时表示确认无 override，checkRPM 不再查 DB。
 	UserGroupRPMOverrideGroupID int64
 
+	// UserGroupDeniedModels 来自 auth cache snapshot 的 (user, group) 禁用模型，
+	// 即该 API Key 所属用户在 Key 分组内不能使用的模型。字段不持久化到 users 表。
+	UserGroupDeniedModels []string
+
 	APIKeys       []APIKey
 	Subscriptions []UserSubscription
 }
 
 func (u *User) IsAdmin() bool {
-	return u.Role == RoleAdmin
+	return u != nil && IsAdminRole(u.Role)
+}
+
+func IsAdminRole(role string) bool { return role == RoleAdmin || role == RoleSuperAdmin }
+func (u *User) IsSuperAdmin() bool { return u != nil && u.Role == RoleSuperAdmin }
+
+func (u *User) IsObserver() bool {
+	return u.Role == RoleObserver
 }
 
 func (u *User) IsActive() bool {

@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -188,9 +187,9 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		return nil
 	}
 
-	visible, accounts, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
+	visible, catalog, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
 	if err != nil {
-		return fmt.Errorf("load group configured Codex models: %w", err)
+		return fmt.Errorf("load group configured Codex capabilities: %w", err)
 	}
 	var configuredModels []string
 	if !group.CodexModelsManifestConfig.Enabled {
@@ -212,7 +211,12 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		}
 		changed = true
 	}
-	filtered, retired, err := filterRetiredOpenAIPublicModelsBody(body, accounts, true)
+	body, restricted, err := restrictExcelBPSCodexModelsManifest(body, catalog, group)
+	if err != nil {
+		return fmt.Errorf("restrict group BPS capabilities: %w", err)
+	}
+	changed = changed || restricted
+	filtered, retired, err := filterRetiredOpenAIPublicModelsBody(body, catalog, true)
 	if err != nil {
 		return fmt.Errorf("filter retired Codex models: %w", err)
 	}
@@ -259,7 +263,6 @@ func loadCodexGroupCatalogAccounts(ctx context.Context, repo AccountRepository, 
 			PlatformDeepseek,
 			PlatformMiniMax,
 			PlatformOpenCodeGo,
-			PlatformCommandCode,
 		},
 		false,
 	)
@@ -269,24 +272,38 @@ func loadCodexGroupCatalogAccounts(ctx context.Context, repo AccountRepository, 
 	return visible, groupAccounts, nil
 }
 
-func openAIConfiguredCodexModelIDs(accounts []Account) []string {
+func openAIConfiguredCodexModelIDs(accounts []Account, groupID *int64) []string {
 	seen := make(map[string]struct{})
 	models := make([]string, 0)
+	add := func(modelID string) {
+		modelID = strings.TrimSpace(modelID)
+		if modelID == "" || strings.Contains(modelID, "*") {
+			return
+		}
+		if _, exists := seen[modelID]; exists {
+			return
+		}
+		seen[modelID] = struct{}{}
+		models = append(models, modelID)
+	}
 	for i := range accounts {
 		account := &accounts[i]
 		if account.Platform != PlatformOpenAI {
 			continue
 		}
-		for modelID := range account.GetModelMapping() {
-			modelID = strings.TrimSpace(modelID)
-			if modelID == "" || strings.Contains(modelID, "*") {
+		mapping := account.GetModelMapping()
+		for modelID := range mapping {
+			// 账号在本分组里被限制了可用模型时，只公布允许的那部分。
+			if !account.IsModelAllowedInGroup(groupID, modelID) {
 				continue
 			}
-			if _, exists := seen[modelID]; exists {
-				continue
+			add(modelID)
+		}
+		// 没有映射、但在本分组里被限制了模型的账号，按限制清单公布。
+		if len(mapping) == 0 {
+			for _, modelID := range groupAllowedConcreteModels(account, groupID) {
+				add(modelID)
 			}
-			seen[modelID] = struct{}{}
-			models = append(models, modelID)
 		}
 	}
 	sort.Strings(models)
@@ -294,7 +311,11 @@ func openAIConfiguredCodexModelIDs(accounts []Account) []string {
 }
 
 func openAIConfiguredCodexModelIDsForGroup(accounts []Account, group *Group) []string {
-	models := supplementUnmappedOpenAIModels(accounts, openAIConfiguredCodexModelIDs(accounts))
+	var groupID *int64
+	if group != nil {
+		groupID = &group.ID
+	}
+	models := supplementUnmappedOpenAIModels(accounts, groupID, openAIConfiguredCodexModelIDs(accounts, groupID))
 	if group == nil || !group.ModelAllowlistEnabled() {
 		return filterRetiredOpenAIModelIDs(accounts, models)
 	}
@@ -310,7 +331,7 @@ func openAIConfiguredCodexModelIDsForGroup(accounts []Account, group *Group) []s
 		}
 		for i := range accounts {
 			account := &accounts[i]
-			if account.Platform != PlatformOpenAI {
+			if account.Platform != PlatformOpenAI || !account.IsModelAllowedInGroup(groupID, selectedModel) {
 				continue
 			}
 			mappedModel, matched := account.ResolveMappedModel(selectedModel)
@@ -421,7 +442,6 @@ type configuredCodexModelDescriptor struct {
 
 type codexModelMetadataOverride struct {
 	UpstreamModelMetadata
-	audioInput              bool
 	reasoningConflict       bool
 	inputModalitiesConflict bool
 }
@@ -455,20 +475,8 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 		InputModalities:                   []string{"text"},
 	}
 
-	// K3.1 Pro requires thinking; the generic "none" default is rejected upstream.
-	// Source: https://www.kimi.com/code/docs/kimi-code/models.html
-	if isKimiK31Model(modelID) {
-		defaultReasoningLevel := "high"
-		descriptor.DefaultReasoningLevel = &defaultReasoningLevel
-		descriptor.SupportedReasoningLevels = []configuredCodexReasoningLevel{
-			{Effort: "low", Description: configuredCodexReasoningLevelDescription("low")},
-			{Effort: "high", Description: configuredCodexReasoningLevelDescription("high")},
-			{Effort: "max", Description: configuredCodexReasoningLevelDescription("max")},
-		}
-	}
-
 	if isDeepSeekCodexModel(modelID) {
-		defaultReasoningLevel := deepSeekDefaultReasoningEffort
+		defaultReasoningLevel := "high"
 		descriptor.DisplayName = deepSeekCodexDisplayName(modelID)
 		descriptor.Description = "DeepSeek coding and reasoning model routed through Sub2API."
 		descriptor.DefaultReasoningLevel = &defaultReasoningLevel
@@ -558,22 +566,6 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 		// The October 12, 2026 Codex/Work default increased to 500k after
 		// the bundled official snapshot. Explicit upstream metadata still wins.
 		descriptor.ContextWindow = 500_000
-		// The two 6.2 descriptors now occupy the first two slots.
-		descriptor.Priority = 3
-	}
-	var metadata json.RawMessage
-	switch openai.GPT62ModelID(modelID) {
-	case "gpt-6.2-sol":
-		metadata = openai.CodexGPT62SolMetadata
-	case "gpt-6.2-astra":
-		metadata = openai.CodexGPT62AstraMetadata
-	}
-	if len(metadata) > 0 {
-		if err := json.Unmarshal(metadata, &descriptor); err != nil {
-			panic(err)
-		}
-		descriptor.Slug = modelID
-		descriptor.officialMetadata = metadata
 	}
 	if openai.IsGPT61TerraModelSpelling(modelID) {
 		// The Codex descriptor differs from the API model page: Codex offers
@@ -803,10 +795,6 @@ func deepSeekCodexDisplayName(modelID string) string {
 	}
 }
 
-// deepSeekDefaultReasoningEffort is the default level of DeepSeek's
-// low/high/max reasoning scale.
-const deepSeekDefaultReasoningEffort = "high"
-
 func isDeepSeekCodexModel(modelID string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(modelID)), "deepseek-")
 }
@@ -961,20 +949,32 @@ func buildCodexModelsManifestForAccounts(
 	}
 	imageInputModels := make(map[string]bool, len(modelIDs))
 	searchToolModels := make(map[string]bool, len(modelIDs))
-	metadataModels := codexCatalogMetadataModels(
-		effectivePlatform,
-		modelIDs,
-		accounts,
-		compositeRoutes,
-		compositeRoutesAvailable,
-	)
+	var groupID *int64
+	if group != nil {
+		groupID = &group.ID
+	}
+	metadataModels := make(map[string]string, len(modelIDs))
 	modelMetadata := make(map[string]codexModelMetadataOverride, len(modelIDs))
 	for _, modelID := range modelIDs {
 		modelID = strings.TrimSpace(modelID)
+		// 模型能力按本分组里允许服务该模型的账号汇总，被分组限制排除的账号不参与。
+		modelAccounts := accountsAllowedInGroupForModel(accounts, groupID, modelID)
+		if modelID != "" {
+			metadataModelID := resolveCodexCatalogMetadataModel(
+				effectivePlatform,
+				modelID,
+				modelAccounts,
+				compositeRoutes,
+				compositeRoutesAvailable,
+			)
+			if metadataModelID != "" && metadataModelID != modelID {
+				metadataModels[modelID] = metadataModelID
+			}
+		}
 		if groupCodexModelSupportsImageInput(
 			effectivePlatform,
 			modelID,
-			accounts,
+			modelAccounts,
 			compositeRoutes,
 			compositeRoutesAvailable,
 		) {
@@ -983,7 +983,7 @@ func buildCodexModelsManifestForAccounts(
 		if groupCodexModelSupportsSearchTool(
 			effectivePlatform,
 			modelID,
-			accounts,
+			modelAccounts,
 			compositeRoutes,
 			compositeRoutesAvailable,
 		) {
@@ -992,7 +992,7 @@ func buildCodexModelsManifestForAccounts(
 		if metadata, ok := groupCodexModelMetadata(
 			effectivePlatform,
 			modelID,
-			accounts,
+			modelAccounts,
 			group,
 			compositeRoutes,
 			compositeRoutesAvailable,
@@ -1000,7 +1000,14 @@ func buildCodexModelsManifestForAccounts(
 			modelMetadata[modelID] = metadata
 		}
 	}
-	return buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata)
+	body, err := buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata)
+	if err != nil || effectivePlatform != PlatformOpenAI {
+		return body, err
+	}
+	// Conflicting aliases can intentionally omit synced metadata. Do not let
+	// the bundled Astra defaults reintroduce v2 for a possible BPS route.
+	body, _, err = restrictExcelBPSCodexModelsManifest(body, accounts, group)
+	return body, err
 }
 
 func buildCodexModelsManifest(
@@ -1039,7 +1046,6 @@ func buildCodexModelsManifest(
 			// a stale official Astra snapshot cannot downgrade the catalog.
 			descriptor.InputModalities = []string{"text", "image"}
 		}
-		descriptor.InputModalities = codexAudioInputModalities(descriptor.InputModalities, modelMetadata[modelID].audioInput)
 		if metadataModelID != modelID {
 			descriptor.DisplayName = modelID
 			descriptor.Description = configuredCodexCustomDescription
@@ -1064,43 +1070,6 @@ func buildCodexModelsManifest(
 	return json.Marshal(struct {
 		Models []json.RawMessage `json:"models"`
 	}{Models: models})
-}
-
-func codexAudioInputModalities(modalities []string, supported bool) []string {
-	if !supported {
-		return slices.DeleteFunc(modalities, func(modality string) bool { return modality == "audio" })
-	}
-	if !slices.Contains(modalities, "audio") {
-		return append(modalities, "audio")
-	}
-	return modalities
-}
-
-func codexCatalogMetadataModels(
-	platform string,
-	modelIDs []string,
-	accounts []Account,
-	compositeRoutes []CompositeModelRoute,
-	compositeRoutesAvailable bool,
-) map[string]string {
-	metadataModels := make(map[string]string, len(modelIDs))
-	for _, modelID := range modelIDs {
-		modelID = strings.TrimSpace(modelID)
-		if modelID == "" {
-			continue
-		}
-		metadataModelID := resolveCodexCatalogMetadataModel(
-			platform,
-			modelID,
-			accounts,
-			compositeRoutes,
-			compositeRoutesAvailable,
-		)
-		if metadataModelID != "" && metadataModelID != modelID {
-			metadataModels[modelID] = metadataModelID
-		}
-	}
-	return metadataModels
 }
 
 func resolveCodexCatalogMetadataModel(
@@ -1199,9 +1168,7 @@ func groupCodexModelSupportsImageInput(
 			return false
 		}
 	}
-	switch platform {
-	case PlatformOpenAI, PlatformGrok, PlatformDeepseek, PlatformOpenCodeGo, PlatformCommandCode:
-	default:
+	if platform != PlatformOpenAI && platform != PlatformGrok && platform != PlatformDeepseek && platform != PlatformOpenCodeGo {
 		return false
 	}
 
@@ -1335,38 +1302,12 @@ func codexExplicitModelMappingClaims(account Account, modelID string) bool {
 	return mapped != ""
 }
 
-// ImageInputModelsExtraKey is an optional account extra key, set through the
-// admin account API, that lists upstream model IDs accepting image input.
-// It covers models that neither the upstream model list nor models.dev
-// describes, such as multimodal models served by vLLM or SGLang. Declared
-// models advertise image input ahead of synced metadata and name fallbacks.
-const ImageInputModelsExtraKey = "image_input_models"
-
-// accountDeclaresImageInputModel reports whether the account lists
-// upstreamModel under ImageInputModelsExtraKey, ignoring case.
-func accountDeclaresImageInputModel(account *Account, upstreamModel string) bool {
-	model := strings.TrimSpace(upstreamModel)
-	if account == nil || account.Extra == nil || model == "" {
-		return false
-	}
-	declared, _ := account.Extra[ImageInputModelsExtraKey].([]any)
-	for _, value := range declared {
-		if name, ok := value.(string); ok && strings.EqualFold(strings.TrimSpace(name), model) {
-			return true
-		}
-	}
-	return false
-}
-
 func accountCodexModelSupportsImageInput(account *Account, upstreamModel string) bool {
 	if account == nil {
 		return false
 	}
 	switch account.Platform {
-	case PlatformOpenAI, PlatformDeepseek, PlatformOpenCodeGo, PlatformCommandCode:
-		if accountDeclaresImageInputModel(account, upstreamModel) {
-			return true
-		}
+	case PlatformOpenAI, PlatformDeepseek, PlatformOpenCodeGo:
 		if metadata, ok := account.GetUpstreamModelMetadata(upstreamModel); ok {
 			if modalities := normalizeCodexInputModalities(metadata.InputModalities); len(modalities) > 0 {
 				// Official GPT-6 Astra metadata briefly shipped with a stale
@@ -1378,14 +1319,6 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 				}
 				return stringSliceContains(modalities, "image")
 			}
-		}
-		if account.IsCommandCode() {
-			// Only infer capabilities for the provider's own endpoints when a
-			// synced model has no input modalities.
-			model := strings.TrimPrefix(strings.TrimSpace(upstreamModel), "deepseek/")
-			return model == "deepseek-v4.1-flash" &&
-				strings.TrimRight(account.GetOpenAIBaseURL(), "/") == DefaultCommandCodeBaseURL &&
-				strings.TrimRight(account.GetCNProtocolBaseURL(APIProtocolResponses), "/") == DefaultCommandCodeBaseURL
 		}
 		if strings.EqualFold(strings.TrimSpace(upstreamModel), "deepseek-v4-flash-vision-exp") {
 			return account.Type == AccountTypeAPIKey
@@ -1788,6 +1721,9 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	if account == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
 	}
+	if err := ValidateOpenAIOAuthTransportConfiguration(account); err != nil {
+		return nil, err
+	}
 	credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_CREDENTIALS_FAILED", "resolve credential account: %v", err)
@@ -1836,8 +1772,7 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	headers := make(http.Header)
 	if useAPIKeyUpstream {
 		headers.Set("Authorization", "Bearer "+authToken)
-		// 清单按请求头分桶缓存并跨用户共享：不携带用户身份。
-		credAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(ctx), headers)
+		credAccount.ApplyHeaderOverrides(headers)
 	} else {
 		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(ctx, credAccount, authToken)
 		if authErr != nil {
@@ -2033,6 +1968,12 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 		}
 		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		resp, err = s.httpUpstream.Do(req, request.proxyURL, request.accountID, request.accountConcurrency)
+	} else if request.credentialAccount.IsOpenAIOAuthFirefoxUTLSEnabled() {
+		if err := ValidateOpenAIOAuthTransportConfiguration(request.credentialAccount); err != nil {
+			return nil, err
+		}
+		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+		resp, err = doOpenAIFirefoxUpstream(s.httpUpstream, s.cfg, req, request.proxyURL, request.credentialAccount)
 	} else {
 		handled := false
 		if s.pluginManager != nil {
@@ -2176,8 +2117,6 @@ func CodexModelsManifestETag(body []byte) string {
 }
 
 var apiKeyCodexModelsWithoutResponsesLite = map[string]struct{}{
-	"gpt-6.2-sol":   {},
-	"gpt-6.2-astra": {},
 	"gpt-6.1-terra": {},
 	"gpt-6.1-sol":   {},
 	"gpt-6-astra":   {},
@@ -2294,21 +2233,9 @@ func convertOpenAIModelListToCodexManifestForAccount(body []byte, account *Accou
 		metadataModels[id] = capabilityModel
 		capabilities := accountCodexToolCapabilities(account, capabilityModel)
 		applyCodexToolCapabilities(capabilities, entry, true)
-		var modalities []string
-		_ = json.Unmarshal(entry["input_modalities"], &modalities)
-		if len(modalities) == 0 {
-			var declared modelsDevModalities
-			_ = json.Unmarshal(entry["modalities"], &declared)
-			modalities = declared.Input
-		}
-		if len(modalities) == 0 && account != nil {
-			synced, _ := account.GetUpstreamModelMetadata(capabilityModel)
-			modalities = synced.InputModalities
-		}
-		modelMetadata[id] = codexModelMetadataOverride{
-			UpstreamModelMetadata: UpstreamModelMetadata{CodexToolCapabilities: capabilities},
-			audioInput:            accountCodexModelSupportsAudioInput(account, capabilityModel, normalizeCodexInputModalities(modalities)),
-		}
+		modelMetadata[id] = codexModelMetadataOverride{UpstreamModelMetadata: UpstreamModelMetadata{
+			CodexToolCapabilities: capabilities,
+		}}
 	}
 	if len(modelIDs) == 0 {
 		return body
@@ -2533,8 +2460,6 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 		}
 
 		descriptor := newConfiguredCodexModelDescriptor(slug)
-		// A subscription descriptor alone cannot establish audio support for an API key.
-		descriptor.InputModalities = codexAudioInputModalities(descriptor.InputModalities, false)
 		descriptor.SupportsSearchTool = shouldForwardOpenAIResponsesViaRawChatCompletions(account)
 		if accountCodexModelSupportsImageInput(account, slug) {
 			descriptor.InputModalities = []string{"text", "image"}
@@ -2577,15 +2502,6 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 			imageDetailOriginal := json.RawMessage("true")
 			if !bytes.Equal(bytes.TrimSpace(model["supports_image_detail_original"]), imageDetailOriginal) {
 				model["supports_image_detail_original"] = imageDetailOriginal
-				modelChanged = true
-			}
-		} else if account != nil && resolveUpstreamProtocol(account, APIProtocolResponses, capabilityModel, nil) != APIProtocolResponses {
-			var modalities []string
-			if json.Unmarshal(model["input_modalities"], &modalities) == nil && slices.Contains(modalities, "audio") {
-				model["input_modalities"], err = json.Marshal(codexAudioInputModalities(modalities, false))
-				if err != nil {
-					return nil, fmt.Errorf("encode input modalities for model %q: %w", slug, err)
-				}
 				modelChanged = true
 			}
 		}
@@ -2676,6 +2592,9 @@ func validateCodexModelsManifestEnvelope(body []byte) error {
 func buildOpenAIModelsCacheKey(request openAIModelsRequest) string {
 	hasher := sha256.New()
 	_, _ = fmt.Fprintf(hasher, "%d\n%d\n%t\n%s\n%s\n", request.accountID, request.credentialAccountID, request.standardModelsList, request.proxyURL, request.url)
+	if request.credentialAccount.IsOpenAIOAuthFirefoxUTLSEnabled() {
+		_, _ = fmt.Fprintln(hasher, OpenAIOAuthTransportFirefoxUTLS)
+	}
 	headerNames := make([]string, 0, len(request.headers))
 	for name := range request.headers {
 		headerNames = append(headerNames, name)

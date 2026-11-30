@@ -28,14 +28,17 @@ func IsWindowExpired(windowStart *time.Time, duration time.Duration) bool {
 }
 
 type APIKey struct {
-	ID          int64
-	UserID      int64
-	Key         string
-	Name        string
-	GroupID     *int64
-	Status      string
-	IPWhitelist []string
-	IPBlacklist []string
+	OperatingAccess *OperatingAccess `json:"-"`
+	ID              int64
+	UserID          int64
+	Key             string
+	KeyHash         string // Historical hash-only credentials, never returned by DTOs.
+	KeyPrefix       string
+	Name            string
+	GroupID         *int64
+	Status          string
+	IPWhitelist     []string
+	IPBlacklist     []string
 	// 预编译的 IP 规则，用于认证热路径避免重复 ParseIP/ParseCIDR。
 	CompiledIPWhitelist *ip.CompiledIPRules `json:"-"`
 	CompiledIPBlacklist *ip.CompiledIPRules `json:"-"`
@@ -46,6 +49,9 @@ type APIKey struct {
 	User                *User
 	Group               *Group
 	CurrentConcurrency  int
+	// Trial is attached from the authoritative inventory, never from auth caches.
+	Trial        *GachaInventoryItem `json:"-"`
+	TrialLeaseID string              `json:"-"`
 
 	// Quota fields
 	Quota     float64    // Quota limit in USD (0 = unlimited)

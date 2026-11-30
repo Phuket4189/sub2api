@@ -10,19 +10,20 @@ import (
 )
 
 type User struct {
-	ID            int64      `json:"id"`
-	Email         string     `json:"email"`
-	Username      string     `json:"username"`
-	Role          string     `json:"role"`
-	Balance       float64    `json:"balance"`
-	FrozenBalance float64    `json:"frozen_balance"`
-	Concurrency   int        `json:"concurrency"`
-	Status        string     `json:"status"`
-	AllowedGroups []int64    `json:"allowed_groups"`
-	LastActiveAt  *time.Time `json:"last_active_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	DeletedAt     *time.Time `json:"deleted_at,omitempty"`
+	ID               int64      `json:"id"`
+	Email            string     `json:"email"`
+	Username         string     `json:"username"`
+	Role             string     `json:"role"`
+	Balance          float64    `json:"balance"`
+	FrozenBalance    float64    `json:"frozen_balance"`
+	Concurrency      int        `json:"concurrency"`
+	Status           string     `json:"status"`
+	AllowedGroups    []int64    `json:"allowed_groups"`
+	ObserverGroupIDs []int64    `json:"observer_group_ids"`
+	LastActiveAt     *time.Time `json:"last_active_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	DeletedAt        *time.Time `json:"deleted_at,omitempty"`
 
 	// 余额不足通知
 	BalanceNotifyEnabled       bool               `json:"balance_notify_enabled"`
@@ -54,21 +55,24 @@ type AdminUser struct {
 }
 
 type APIKey struct {
-	ID          int64      `json:"id"`
-	UserID      int64      `json:"user_id"`
-	Key         string     `json:"key"`
-	Name        string     `json:"name"`
-	GroupID     *int64     `json:"group_id"`
-	Status      string     `json:"status"`
-	IPWhitelist []string   `json:"ip_whitelist"`
-	IPBlacklist []string   `json:"ip_blacklist"`
-	LastUsedAt  *time.Time `json:"last_used_at"`
-	LastUsedIP  *string    `json:"last_used_ip"`
-	Quota       float64    `json:"quota"`      // Quota limit in USD (0 = unlimited)
-	QuotaUsed   float64    `json:"quota_used"` // Used quota amount in USD
-	ExpiresAt   *time.Time `json:"expires_at"` // Expiration time (nil = never expires)
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	OperatingAccess *service.OperatingAccess `json:"operating_access,omitempty"`
+	ManagedTrial    bool                     `json:"managed_trial"`
+	KeyDisplay      string                   `json:"key_display,omitempty"`
+	ID              int64                    `json:"id"`
+	UserID          int64                    `json:"user_id"`
+	Key             string                   `json:"key"`
+	Name            string                   `json:"name"`
+	GroupID         *int64                   `json:"group_id"`
+	Status          string                   `json:"status"`
+	IPWhitelist     []string                 `json:"ip_whitelist"`
+	IPBlacklist     []string                 `json:"ip_blacklist"`
+	LastUsedAt      *time.Time               `json:"last_used_at"`
+	LastUsedIP      *string                  `json:"last_used_ip"`
+	Quota           float64                  `json:"quota"`      // Quota limit in USD (0 = unlimited)
+	QuotaUsed       float64                  `json:"quota_used"` // Used quota amount in USD
+	ExpiresAt       *time.Time               `json:"expires_at"` // Expiration time (nil = never expires)
+	CreatedAt       time.Time                `json:"created_at"`
+	UpdatedAt       time.Time                `json:"updated_at"`
 	// CurrentConcurrency is the real-time active request count for this API key.
 	CurrentConcurrency int `json:"current_concurrency"`
 
@@ -91,13 +95,19 @@ type APIKey struct {
 }
 
 type Group struct {
-	ID             int64   `json:"id"`
-	Name           string  `json:"name"`
-	Description    string  `json:"description"`
-	Platform       string  `json:"platform"`
-	RateMultiplier float64 `json:"rate_multiplier"`
-	IsExclusive    bool    `json:"is_exclusive"`
-	Status         string  `json:"status"`
+	StandardRateMultiplier     float64                  `json:"standard_rate_multiplier"`
+	PricingOffer               *service.GroupPriceOffer `json:"pricing_offer,omitempty"`
+	OperatingAccess            *service.OperatingAccess `json:"operating_access,omitempty"`
+	SecurityPolicyEnabled      bool                     `json:"security_policy_enabled"`
+	SecurityPolicyMode         string                   `json:"security_policy_mode"`
+	SecurityPolicyEmailEnabled bool                     `json:"security_policy_email_enabled"`
+	ID                         int64                    `json:"id"`
+	Name                       string                   `json:"name"`
+	Description                string                   `json:"description"`
+	Platform                   string                   `json:"platform"`
+	RateMultiplier             float64                  `json:"rate_multiplier"`
+	IsExclusive                bool                     `json:"is_exclusive"`
+	Status                     string                   `json:"status"`
 
 	// I18n 名称与描述的各语言译文。只有管理端输出；用户侧接口经 Localized 把
 	// name/description 换成请求语言的版本后清空本字段。
@@ -171,11 +181,14 @@ type Group struct {
 // 注意：普通用户接口不得返回 model_routing/account_count/account_groups 等内部信息。
 type AdminGroup struct {
 	Group
+	GroupFallbackAdminFields
 	// ForceOpenAIFast 是管理端请求策略，用户侧分组 DTO 无需暴露。
 	ForceOpenAIFast      bool `json:"force_openai_fast"`
 	ForceOpenAIUltrafast bool `json:"force_openai_ultrafast"`
 	// FreeOpenAIFast 是管理端计费策略，用户侧分组 DTO 无需暴露。
 	FreeOpenAIFast bool `json:"free_openai_fast"`
+	// StreamOnly 是管理端请求策略（只接受流式的对话生成请求），用户侧分组 DTO 无需暴露。
+	StreamOnly bool `json:"stream_only"`
 
 	// 分组利润控制（五个 token 平台分组可启用；margin/buffer 为小数存储）。
 	// 仅管理员可见：这三个字段与同响应中的 rate_multiplier 相乘即可反推出
@@ -211,11 +224,14 @@ type AdminGroup struct {
 }
 
 type Account struct {
-	ID       int64   `json:"id"`
-	Name     string  `json:"name"`
-	Notes    *string `json:"notes"`
-	Platform string  `json:"platform"`
-	Type     string  `json:"type"`
+	AntiDegradation bool    `json:"anti_degradation"`
+	ProtectionScope string  `json:"protection_scope"`
+	ProtectionMode  string  `json:"protection_mode"`
+	ID              int64   `json:"id"`
+	Name            string  `json:"name"`
+	Notes           *string `json:"notes"`
+	Platform        string  `json:"platform"`
+	Type            string  `json:"type"`
 	// Credentials 经 RedactCredentials 处理后只含非敏感子键；敏感 token / api_key / 私钥
 	// 的存在性通过 CredentialsStatus（has_<key>）暴露，原始值不返回前端。
 	Credentials             map[string]any                 `json:"credentials"`
@@ -230,6 +246,7 @@ type Account struct {
 	LoadFactor              *int                           `json:"load_factor,omitempty"`
 	Priority                int                            `json:"priority"`
 	RateMultiplier          float64                        `json:"rate_multiplier"`
+	GroupRateMultiplier     float64                        `json:"group_rate_multiplier"`
 	Status                  string                         `json:"status"`
 	ErrorMessage            string                         `json:"error_message"`
 	LastUsedAt              *time.Time                     `json:"last_used_at"`
@@ -340,11 +357,14 @@ type Account struct {
 // repeated account_groups and groups object graphs. Fetch /admin/accounts/:id
 // for the complete Account DTO when editing or inspecting an account.
 type AccountListItem struct {
-	ID       int64   `json:"id"`
-	Name     string  `json:"name"`
-	Notes    *string `json:"notes"`
-	Platform string  `json:"platform"`
-	Type     string  `json:"type"`
+	AntiDegradation bool    `json:"anti_degradation"`
+	ProtectionScope string  `json:"protection_scope"`
+	ProtectionMode  string  `json:"protection_mode"`
+	ID              int64   `json:"id"`
+	Name            string  `json:"name"`
+	Notes           *string `json:"notes"`
+	Platform        string  `json:"platform"`
+	Type            string  `json:"type"`
 
 	Credentials       map[string]any                 `json:"credentials,omitempty"`
 	CredentialsStatus map[string]bool                `json:"credentials_status,omitempty"`
@@ -359,6 +379,7 @@ type AccountListItem struct {
 	LoadFactor              *int       `json:"load_factor,omitempty"`
 	Priority                int        `json:"priority"`
 	RateMultiplier          float64    `json:"rate_multiplier"`
+	GroupRateMultiplier     float64    `json:"group_rate_multiplier"`
 	Status                  string     `json:"status"`
 	ErrorMessage            string     `json:"error_message"`
 	LastUsedAt              *time.Time `json:"last_used_at"`
@@ -432,10 +453,12 @@ type AccountListItem struct {
 }
 
 type AccountGroup struct {
-	AccountID int64     `json:"account_id"`
-	GroupID   int64     `json:"group_id"`
-	Priority  int       `json:"priority"`
-	CreatedAt time.Time `json:"created_at"`
+	AccountID int64 `json:"account_id"`
+	GroupID   int64 `json:"group_id"`
+	Priority  int   `json:"priority"`
+	// AllowedModels 为空表示账号在该分组内不限制模型
+	AllowedModels []string  `json:"allowed_models,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 
 	Account *Account `json:"account,omitempty"`
 	Group   *Group   `json:"group,omitempty"`
@@ -461,21 +484,20 @@ type Proxy struct {
 
 type ProxyWithAccountCount struct {
 	Proxy
-	AccountCount   int64      `json:"account_count"`
-	LatencyMs      *int64     `json:"latency_ms,omitempty"`
-	LatencyStatus  string     `json:"latency_status,omitempty"`
-	LatencyMessage string     `json:"latency_message,omitempty"`
-	IPAddress      string     `json:"ip_address,omitempty"`
-	Country        string     `json:"country,omitempty"`
-	CountryCode    string     `json:"country_code,omitempty"`
-	Region         string     `json:"region,omitempty"`
-	City           string     `json:"city,omitempty"`
-	QualityStatus  string     `json:"quality_status,omitempty"`
-	QualityScore   *int       `json:"quality_score,omitempty"`
-	QualityGrade   string     `json:"quality_grade,omitempty"`
-	QualitySummary string     `json:"quality_summary,omitempty"`
-	QualityChecked *int64     `json:"quality_checked,omitempty"`
-	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
+	AccountCount   int64  `json:"account_count"`
+	LatencyMs      *int64 `json:"latency_ms,omitempty"`
+	LatencyStatus  string `json:"latency_status,omitempty"`
+	LatencyMessage string `json:"latency_message,omitempty"`
+	IPAddress      string `json:"ip_address,omitempty"`
+	Country        string `json:"country,omitempty"`
+	CountryCode    string `json:"country_code,omitempty"`
+	Region         string `json:"region,omitempty"`
+	City           string `json:"city,omitempty"`
+	QualityStatus  string `json:"quality_status,omitempty"`
+	QualityScore   *int   `json:"quality_score,omitempty"`
+	QualityGrade   string `json:"quality_grade,omitempty"`
+	QualitySummary string `json:"quality_summary,omitempty"`
+	QualityChecked *int64 `json:"quality_checked,omitempty"`
 }
 
 // AdminProxy 是管理员接口使用的 proxy DTO（包含密码等敏感字段）。
@@ -488,21 +510,20 @@ type AdminProxy struct {
 // AdminProxyWithAccountCount 是管理员接口使用的带账号统计的 proxy DTO。
 type AdminProxyWithAccountCount struct {
 	AdminProxy
-	AccountCount   int64      `json:"account_count"`
-	LatencyMs      *int64     `json:"latency_ms,omitempty"`
-	LatencyStatus  string     `json:"latency_status,omitempty"`
-	LatencyMessage string     `json:"latency_message,omitempty"`
-	IPAddress      string     `json:"ip_address,omitempty"`
-	Country        string     `json:"country,omitempty"`
-	CountryCode    string     `json:"country_code,omitempty"`
-	Region         string     `json:"region,omitempty"`
-	City           string     `json:"city,omitempty"`
-	QualityStatus  string     `json:"quality_status,omitempty"`
-	QualityScore   *int       `json:"quality_score,omitempty"`
-	QualityGrade   string     `json:"quality_grade,omitempty"`
-	QualitySummary string     `json:"quality_summary,omitempty"`
-	QualityChecked *int64     `json:"quality_checked,omitempty"`
-	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
+	AccountCount   int64  `json:"account_count"`
+	LatencyMs      *int64 `json:"latency_ms,omitempty"`
+	LatencyStatus  string `json:"latency_status,omitempty"`
+	LatencyMessage string `json:"latency_message,omitempty"`
+	IPAddress      string `json:"ip_address,omitempty"`
+	Country        string `json:"country,omitempty"`
+	CountryCode    string `json:"country_code,omitempty"`
+	Region         string `json:"region,omitempty"`
+	City           string `json:"city,omitempty"`
+	QualityStatus  string `json:"quality_status,omitempty"`
+	QualityScore   *int   `json:"quality_score,omitempty"`
+	QualityGrade   string `json:"quality_grade,omitempty"`
+	QualitySummary string `json:"quality_summary,omitempty"`
+	QualityChecked *int64 `json:"quality_checked,omitempty"`
 }
 
 type ProxyAccountSummary struct {
@@ -604,11 +625,6 @@ type UsageLog struct {
 	AccountID int64  `json:"account_id"`
 	RequestID string `json:"request_id"`
 	Model     string `json:"model"`
-	// ResponseModel is the final model that actually answered the request. It is
-	// only populated for regular users when the record's channel enables
-	// features_config.expose_response_model and it differs from Model. The
-	// intermediate mapping chain is never exposed.
-	ResponseModel *string `json:"response_model,omitempty"`
 	// ServiceTier records the OpenAI service tier used for billing, e.g. "priority" / "flex".
 	ServiceTier *string `json:"service_tier,omitempty"`
 	// ReasoningEffort is the client-requested effort (mapping-hidden, like Model).
@@ -835,4 +851,21 @@ type PromoCodeUsage struct {
 	UsedAt      time.Time `json:"used_at"`
 
 	User *User `json:"user,omitempty"`
+}
+
+// SecurityPolicyKeyword 是安全策略自定义词的管理端 DTO。
+type SecurityPolicyKeyword struct {
+	ID        int64     `json:"id"`
+	GroupID   *int64    `json:"group_id"`
+	Keyword   string    `json:"keyword"`
+	Category  string    `json:"category"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SecurityPolicyKeywordSeed 是内置 seed 词的管理端 DTO（只读）。
+type SecurityPolicyKeywordSeed struct {
+	Keyword  string `json:"keyword"`
+	Category string `json:"category"`
 }

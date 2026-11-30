@@ -16,10 +16,11 @@ import (
 // logging request content.
 func requestBodyReadFailure(reqLog *zap.Logger, req *http.Request, err error) (int, string) {
 	failure := pkghttputil.DescribeRequestBodyReadFailure(req, err)
-	if failure.Kind != pkghttputil.RequestBodyReadErrorMaxBytes {
-		logRequestBodyReadFailure(reqLog, failure)
+	if failure.Kind == pkghttputil.RequestBodyReadErrorMaxBytes {
+		return failure.Status, buildBodyTooLargeMessage(failure.MaxBytesLimit)
 	}
-	return failure.Status, failure.ClientMessage()
+	logRequestBodyReadFailure(reqLog, failure)
+	return failure.Status, failure.Message
 }
 
 func logRequestBodyReadFailure(reqLog *zap.Logger, failure pkghttputil.RequestBodyReadFailure) {

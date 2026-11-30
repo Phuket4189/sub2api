@@ -230,7 +230,7 @@ func (h *PluginHandler) ServeUIAsset(c *gin.Context) {
 		c.Status(http.StatusGone)
 		return
 	}
-	relative := strings.TrimPrefix(c.Param("path"), "/")
+	relative := pluginUIAssetPath(c.Param("path"))
 	data, logicalPath, err := h.manager.ReadUIAsset(c.Request.Context(), pluginID, relative)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -270,4 +270,19 @@ func randomPluginToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buffer), nil
+}
+
+// pluginUIAssetPath tolerates intermediaries forwarding a URL fragment as part
+// of the request path. Only the host-generated entrypoint fragment is accepted;
+// asset tokens, manifest membership and payload hashes are still checked.
+func pluginUIAssetPath(path string) string {
+	path = strings.TrimPrefix(path, "/")
+	const prefix = "index.html#bridge_token="
+	if strings.HasPrefix(path, prefix) {
+		token := strings.TrimPrefix(path, prefix)
+		if decoded, err := hex.DecodeString(token); err == nil && len(decoded) == 32 {
+			return "index.html"
+		}
+	}
+	return path
 }

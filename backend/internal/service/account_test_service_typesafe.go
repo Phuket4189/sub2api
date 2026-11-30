@@ -39,9 +39,8 @@ func (s *AccountTestService) testTypeSafeAccountConnection(c *gin.Context, accou
 	if state == "" {
 		state = typeSafeTestDefaultState
 	}
-	model := firstNonEmpty(account.GetMappedModel(typesafe.JevLatestModel), typesafe.JevLatestModel)
 	payload, err := json.Marshal(map[string]any{
-		"model": model,
+		"model": typesafe.JevLatestModel,
 		"state": state,
 		"questions": map[string]any{
 			typeSafeTestQuestionID: map[string]any{
@@ -60,7 +59,7 @@ func (s *AccountTestService) testTypeSafeAccountConnection(c *gin.Context, accou
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	s.sendEvent(c, TestEvent{Type: "test_start", Model: model})
+	s.sendEvent(c, TestEvent{Type: "test_start", Model: typesafe.JevLatestModel})
 
 	req, err := typesafe.NewSystemOneRequest(ctx, baseURL, apiKey, payload)
 	if err != nil {

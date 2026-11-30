@@ -1260,3 +1260,15 @@ func (c *concurrencyCache) cleanupStaleProcessSlotsForIndex(
 	c.removeActiveIndexMembers(ctx, spec.indexKey, staleMembers)
 	return nil
 }
+
+// Diagnostic probes use a separate Redis namespace across all app instances.
+// A crashed probe expires with the regular slot TTL; normal exits remove it.
+func (c *concurrencyCache) AcquireDiagnosticAccountSlot(ctx context.Context, accountID int64, requestID string) (bool, error) {
+	key := "concurrency:diagnostic:account:" + strconv.FormatInt(accountID, 10)
+	result, _, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, key + ":live"}, 1, c.slotTTLSeconds, requestID)
+	return result == 1, err
+}
+func (c *concurrencyCache) ReleaseDiagnosticAccountSlot(ctx context.Context, accountID int64, requestID string) error {
+	key := "concurrency:diagnostic:account:" + strconv.FormatInt(accountID, 10)
+	return c.rdb.ZRem(ctx, key, requestID).Err()
+}

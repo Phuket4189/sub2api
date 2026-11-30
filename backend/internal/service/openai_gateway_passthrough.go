@@ -9,10 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"io"
 	"net/http"
-	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -351,8 +350,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	agentTaskRecoveryTried := false
-	ticket := s.beginPassiveTicket(c, account, startTime, true)
-	defer ticket.finish(ctx, c)
 	compactModelFallbackRetried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	var resp *http.Response
@@ -376,7 +373,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		upstreamStart := time.Now()
-		ticket.outgoing(c, upstreamReq, body)
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
@@ -506,7 +502,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	defer func() { _ = resp.Body.Close() }()
 	serviceTier := extractOpenAIServiceTierFromBody(body)
 	s.bindHTTPResponseAccount(ctx, c, account, responseID)
-	ticket.accept(c, resp)
 
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if !account.IsShadow() {
@@ -555,6 +550,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	defer requesttiming.Observe(ctx, "build_upstream_request")()
+	if err := validateMode1StagedRequest(c, account, body); err != nil {
+		return nil, err
+	}
 	targetURL := openaiPlatformAPIURL
 	switch account.Type {
 	case AccountTypeOAuth:
@@ -697,7 +696,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
 	// 保证不被覆盖丢失）。
@@ -850,168 +849,6 @@ func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, u
 	c.Data(downstreamStatus, "application/json; charset=utf-8", body)
 }
 
-// isOpenAIInvalidEncryptedContentError 判断上游 400 错误是否为 Responses
-// reasoning/compaction 密文校验失败（invalid_encrypted_content）。
-// 该错误属于确定性请求失败，客户端需据此识别密文失效或验签失败。
-func isOpenAIInvalidEncryptedContentError(statusCode int, upstreamMsg string, body []byte) bool {
-	if statusCode != http.StatusBadRequest {
-		return false
-	}
-	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(body)))
-	if code == "invalid_encrypted_content" {
-		return true
-	}
-	if code == "thinking_signature_invalid" {
-		lowerMsg := strings.ToLower(strings.TrimSpace(upstreamMsg))
-		return strings.Contains(lowerMsg, "encrypted content") &&
-			(strings.Contains(lowerMsg, "could not be verified") || strings.Contains(lowerMsg, "could not be decrypted"))
-	}
-	return false
-}
-
-// sanitizeOpenAIPassthroughClientErrorText 脱敏透传错误字段，除常规敏感参数外，
-// 若账号配置了自定义 base_url 或凭据（api_key/access_token），一并屏蔽，
-// 避免上游错误文案泄露真实上游地址或账号凭据。
-func sanitizeOpenAIPassthroughClientErrorText(account *Account, text string) string {
-	sanitized := sanitizeUpstreamErrorMessage(strings.TrimSpace(text))
-	if sanitized == "" || account == nil {
-		return sanitized
-	}
-	for _, credKey := range []string{"api_key", "access_token", "refresh_token"} {
-		if secret := strings.TrimSpace(account.GetCredential(credKey)); len(secret) >= 6 {
-			sanitized = strings.ReplaceAll(sanitized, secret, "[redacted]")
-		}
-	}
-	rawBaseURL := strings.TrimSpace(account.GetCredential("base_url"))
-	if rawBaseURL == "" {
-		return sanitized
-	}
-	parsed, err := url.Parse(rawBaseURL)
-	if err != nil {
-		return sanitized
-	}
-	host := strings.TrimSpace(parsed.Hostname())
-	if host == "" {
-		return sanitized
-	}
-	return replaceCaseInsensitive(sanitized, host, "[upstream]")
-}
-
-// replaceCaseInsensitive 把 input 中所有大小写不敏感匹配 target 的片段替换为
-// replacement。
-//
-// 必须直接在原始字节上匹配：strings.ToLower 会改变字节长度（"Ⱥ" 2→3 字节、
-// Kelvin 符号 "K" 3→1 字节、非法 UTF-8 单字节→3 字节 U+FFFD），用小写串的下标
-// 去切原串会越界 panic 或漏掉 target。正则的 (?i) 在原串上逐 rune 折叠匹配，
-// 不存在下标错位。
-//
-// target 无法编译为模式（如含非法 UTF-8）时返回空串：调用方会回退到通用文案，
-// 宁可丢弃整段文本，也不把未脱敏的内容写给客户端。
-func replaceCaseInsensitive(input, target, replacement string) string {
-	if input == "" || target == "" {
-		return input
-	}
-	pattern, err := regexp.Compile("(?i)" + regexp.QuoteMeta(target))
-	if err != nil {
-		return ""
-	}
-	return pattern.ReplaceAllLiteralString(input, replacement)
-}
-
-// openAIPassthroughClientErrorFieldMaxBytes 限制透出的 error.type/code/param
-// 单字段长度。三者都是短标识符，超长只可能是上游在夹带其它内容。
-const openAIPassthroughClientErrorFieldMaxBytes = 256
-
-// openAIPassthroughClientErrorField 提取允许写给客户端的标量错误字段。
-// gjson 对对象/数组的 String() 返回整段原始 JSON，直接透出等于把上游任意
-// 扩展字段塞进 type/code/param，因此只接受字符串与数字（部分上游的 code 为
-// 数字），并在脱敏后做长度上限校验，超限即丢弃。
-func openAIPassthroughClientErrorField(account *Account, value gjson.Result) string {
-	if value.Type != gjson.String && value.Type != gjson.Number {
-		return ""
-	}
-	field := sanitizeOpenAIPassthroughClientErrorText(account, value.String())
-	if len(field) > openAIPassthroughClientErrorFieldMaxBytes {
-		return ""
-	}
-	return field
-}
-
-// openAIPassthroughClientErrorCode 返回允许写给客户端的 error.code。
-// error.code 缺失、为 null 或为空白字符串时，沿用 extractUpstreamErrorCode 对
-// "message 内嵌 JSON"形态的兼容提取（与错误分类看到的 code 保持一致）；
-// error.code 是对象、数组或布尔值时不回退，直接视为无 code。
-func openAIPassthroughClientErrorCode(account *Account, body []byte) string {
-	code := gjson.GetBytes(body, "error.code")
-	blank := !code.Exists() || code.Type == gjson.Null ||
-		(code.Type == gjson.String && strings.TrimSpace(code.Str) == "")
-	if !blank {
-		return openAIPassthroughClientErrorField(account, code)
-	}
-	inner := sanitizeOpenAIPassthroughClientErrorText(account, extractUpstreamErrorCode(body))
-	if len(inner) > openAIPassthroughClientErrorFieldMaxBytes || strings.HasPrefix(inner, "{") || strings.HasPrefix(inner, "[") {
-		return ""
-	}
-	return inner
-}
-
-// writeOpenAIPassthroughStructuredErrorEnvelope 在净化后的 OpenAI 错误信封内
-// 仅保留标准的 type/code/param/message 四个字段（不透传任意扩展字段与敏感响应头），
-// 同时兼容 compact SSE 桥接与响应头净化策略。
-func writeOpenAIPassthroughStructuredErrorEnvelope(
-	c *gin.Context,
-	downstreamStatus int,
-	upstreamHeaders http.Header,
-	body []byte,
-	account *Account,
-	fallbackType string,
-	upstreamMsg string,
-	fallbackMessage string,
-) {
-	if c == nil {
-		return
-	}
-	errType := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.type"))
-	if errType == "" {
-		errType = fallbackType
-	}
-	if errType == "" {
-		errType = "upstream_error"
-	}
-	errorPayload := gin.H{"type": errType}
-	code := openAIPassthroughClientErrorCode(account, body)
-	if code != "" {
-		errorPayload["code"] = code
-	}
-	if param := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.param")); param != "" {
-		errorPayload["param"] = param
-	}
-	message := sanitizeOpenAIPassthroughClientErrorText(account, upstreamMsg)
-	if message == "" {
-		message = fallbackMessage
-	}
-	if message == "" {
-		message = "Upstream request failed"
-	}
-	errorPayload["message"] = message
-
-	// compact 心跳已把响应头提交为 200 时，错误只能以 response.failed 终止事件
-	// 回传。通用桥接会把 code 固定为 upstream_error，这里直接带上结构化 code，
-	// 否则本函数要保留的 error.code 恰好在 compact 流上丢失。
-	if (downstreamStatus < 200 || downstreamStatus >= 300) &&
-		openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
-		writeOpenAICompactSSEFailureWithCode(c, downstreamStatus, code, message)
-		return
-	}
-
-	payload, _ := json.Marshal(gin.H{"error": errorPayload})
-	if writeOpenAICompactSSEBridge(c, downstreamStatus, payload) {
-		return
-	}
-	writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), upstreamHeaders)
-	c.Data(downstreamStatus, "application/json; charset=utf-8", payload)
-}
-
 func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	ctx context.Context,
 	resp *http.Response,
@@ -1119,66 +956,11 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		Detail:               upstreamDetail,
 		UpstreamResponseBody: upstreamDetail,
 	})
-	// 优先遵循管理员配置的错误透传规则，使 openai_passthrough=true 账号与非透传路径
-	// 及 SSE response.failed 路径保持一致；命中 passthrough_body=true 时保留结构化
-	// error.type/code/param 及脱敏消息，同时维持响应头净化与 compact SSE 桥接安全边界。
-	rulePlatform := PlatformOpenAI
-	if account != nil && strings.TrimSpace(account.Platform) != "" {
-		rulePlatform = account.Platform
-	}
-	if status, errType, errMsg, rule, matched := applyErrorPassthroughRuleWithRule(
-		c,
-		rulePlatform,
-		resp.StatusCode,
-		body,
-		resp.StatusCode,
-		"upstream_error",
-		"Upstream request failed",
-	); matched {
-		if rule != nil && rule.PassthroughBody {
-			writeOpenAIPassthroughStructuredErrorEnvelope(
-				c, status, resp.Header, body, account, errType, errMsg, "Upstream request failed",
-			)
-		} else {
-			// 管理员自定义文案原样输出；未配置自定义文案时 errMsg 是上游原始消息，
-			// 必须与其它分支一样脱敏（query 凭据、账号凭据、上游主机名）。
-			if rule == nil || rule.CustomMessage == nil {
-				errMsg = sanitizeOpenAIPassthroughClientErrorText(account, errMsg)
-				if errMsg == "" {
-					errMsg = "Upstream request failed"
-				}
-			}
-			writeOpenAIPassthroughErrorEnvelope(c, status, resp.Header, errMsg)
-		}
-		return fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
-	}
-
-	// invalid_encrypted_content 与 context-window 超限均为确定性请求失败
-	// （shouldFailoverOpenAIPassthroughResponse 已保证不切号），客户端需要其
-	// error.code/param/message 做明确处理（如丢弃失效加密思考块或触发自动压缩）；
-	// 在净化信封内仅保留标准字段并脱敏，不暴露上游额外字段与敏感头。
-	if isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, body) {
-		writeOpenAIPassthroughStructuredErrorEnvelope(
-			c,
-			resp.StatusCode,
-			resp.Header,
-			body,
-			account,
-			openAIUpstreamClientErrorFallbackType,
-			upstreamMsg,
-			openAIUpstreamClientErrorFallbackMessage,
-		)
-	} else if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
-		writeOpenAIPassthroughStructuredErrorEnvelope(
-			c,
-			resp.StatusCode,
-			resp.Header,
-			body,
-			account,
-			"upstream_error",
-			upstreamMsg,
-			"Upstream request failed",
-		)
+	// context-window 超限是确定性请求失败（shouldFailoverOpenAIPassthroughResponse
+	// 已保证不切号），其文案对客户端可操作（如触发自动压缩）；在净化信封内保留
+	// 脱敏后的上游消息，而不是抹成通用文案。
+	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
+		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
 	} else {
 		writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
 	}
@@ -2148,7 +1930,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	responseID := ""
+	ctx = requesttiming.ResponseContext(ctx, resp)
 	ttftMode := s.openAITTFTMode(ctx)
+	requesttiming.Mode(ctx, ttftMode)
 	clientDisconnected := false
 	sawDone := false
 	sawTerminalEvent := false
@@ -2218,6 +2002,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return
 		}
 		flusher.Flush()
+		requesttiming.OutputFlushed(ctx)
 		flushPending = false
 	}
 	defer flushPendingOutput()
@@ -2266,9 +2051,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	needModelReplace := strings.TrimSpace(originalModel) != "" && strings.TrimSpace(mappedModel) != "" && strings.TrimSpace(originalModel) != strings.TrimSpace(mappedModel)
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
-		if t := passiveTicketFrom(c); t != nil && clientDisconnected {
-			t.invalid = true
-		}
 		return &openaiStreamingResultPassthrough{
 			usage:            usage,
 			firstTokenMs:     firstTokenMs,
@@ -2278,12 +2060,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
-	ticket := passiveTicketFrom(c)
 	for documentScanner.Scan() {
 		line := documentScanner.Text()
-		if ticket != nil && ticket.completed && line == "" {
-			ticket.boundary = true
-		}
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
 			eventType = strings.TrimSpace(eventType)
@@ -2295,7 +2073,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			dataBytes := []byte(data)
 			trimmedData := strings.TrimSpace(data)
 			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
-			ticket.event(dataBytes, rawEventType)
 			observer.ObserveOpenAI(dataBytes, rawEventType)
 			if needModelReplace {
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
@@ -2458,6 +2235,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 			}
+			requesttiming.Output(ctx, openAIStreamDataStartsSemanticTTFT(trimmedData, eventType), openAIStreamDataStartsVisibleOutput(trimmedData, eventType), timingTerminal(eventType))
 			if firstTokenMs == nil && openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode) {
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
@@ -2595,7 +2373,6 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	}
 
 	// Detect SSE responses from upstream and convert to JSON.
-	passiveTicketFrom(c).buffered(body, isEventStreamResponse(resp.Header) || bodyHasSSEFraming(body))
 	// Some upstreams (e.g. other sub2api instances) may return SSE even when
 	// stream=false was requested. Without this conversion the client would
 	// receive raw SSE text or a terminal event with empty output.

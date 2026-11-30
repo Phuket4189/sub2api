@@ -153,6 +153,11 @@ func runMainServer() {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
 	defer app.Cleanup()
+	if app.NativeModelTrace != nil {
+		if err := app.NativeModelTrace.Start(); err != nil {
+			log.Fatalf("Native ModelTrace initialization failed: %v", err)
+		}
+	}
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)

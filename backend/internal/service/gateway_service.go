@@ -219,7 +219,7 @@ func anthropicStreamEventIsTerminal(eventName, data string) bool {
 }
 
 func cloneStringSlice(src []string) []string {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	dst := make([]string, len(src))
@@ -564,18 +564,6 @@ type GatewayCache interface {
 	GetReasoningContent(ctx context.Context, itemID string) (string, error)
 }
 
-// GatewayStickySessionCompareCache is an optional GatewayCache capability. The
-// production Redis cache compares and writes atomically; cache stubs do not
-// need to implement it for ordinary gateway tests.
-type GatewayStickySessionCompareCache interface {
-	// CompareAndBindSessionAccountID writes accountID and returns true when the
-	// key is missing, already holds accountID (only the TTL is refreshed) or
-	// holds one of replaceableAccountIDs, i.e. a value this request may have
-	// written itself. A key holding any other account was rebound by another
-	// request: it is left alone and false is returned.
-	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
-}
-
 // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
 func derefGroupID(groupID *int64) int64 {
 	if groupID == nil {
@@ -675,16 +663,6 @@ type ClaudeUsage struct {
 	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
-
-	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
-	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
-	thinkingTokens        int
-	thinkingTokensPresent bool
-
-	cacheCreationInputTokensPresent     bool
-	cacheCreationInputTokensFromDetails bool
-	promptTotalTokens                   int
-	promptTotalPresent                  bool
 }
 
 // ForwardResult 转发结果
@@ -758,9 +736,8 @@ func (r *ForwardResult) upstreamPriceFactor() float64 {
 type GatewayFailureStage string
 
 const (
-	GatewayFailureStageInference            GatewayFailureStage = "inference"
-	GatewayFailureStageAccountAuth          GatewayFailureStage = "account_auth"
-	GatewayFailureStageRequestCompatibility GatewayFailureStage = "request_compatibility"
+	GatewayFailureStageInference   GatewayFailureStage = "inference"
+	GatewayFailureStageAccountAuth GatewayFailureStage = "account_auth"
 )
 
 // GatewayFailureScope identifies whether selecting another account can help.
@@ -812,9 +789,6 @@ func (e *UpstreamFailoverError) Error() string {
 	if e != nil && e.Stage == GatewayFailureStageAccountAuth {
 		return fmt.Sprintf("credential failure: %s (failover)", e.Reason)
 	}
-	if e != nil && e.Stage == GatewayFailureStageRequestCompatibility {
-		return fmt.Sprintf("request compatibility failure: %s (failover)", e.Reason)
-	}
 	return fmt.Sprintf("upstream error: %d (failover)", e.StatusCode)
 }
 
@@ -827,10 +801,10 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 }
 
 // ShouldReportAccountScheduleFailure prevents provider- and request-scoped
-// credential failures and local request incompatibility from being misattributed
-// to account health. Legacy and inference failures retain their existing behavior.
+// credential failures from being misattributed to the selected account. Legacy
+// and inference failures retain their existing scheduler-health behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility {
+	if e == nil || e.Reason == "account_traffic_limit" {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
@@ -1067,23 +1041,6 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 		return nil
 	}
 	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
-}
-
-// BindStickySessionUnlessRebound writes the terminal session -> account binding
-// unless another request rebound the key while this one was forwarding. The
-// write only covers values this request may have written itself: a missing key,
-// accountID (only the TTL is refreshed) and the accounts it failed over from.
-// Any other value belongs to another request and survives. Caches without the
-// compare capability fall back to the unconditional write.
-func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
-		return nil
-	}
-	if cache, ok := s.cache.(GatewayStickySessionCompareCache); ok {
-		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, stickySessionTTL)
-		return err
-	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
 // bindGatewayStickySessionDuringSelection preserves the normal eager sticky
@@ -1471,13 +1428,16 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	upstreamReq.Header.Set("Accept", "application/json")
 	upstreamReq.Header.Set("User-Agent", defaultGrokUpstreamUserAgent())
 	applyGrokCLIHeaders(upstreamReq.Header)
-	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
+	account.ApplyHeaderOverrides(upstreamReq.Header)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.httpUpstream.Do(WithAccountTrafficRequest(upstreamReq, account), proxyURL, account.ID, account.Concurrency)
 	if err != nil {
+		if local := AccountTrafficFailover(err); local != nil {
+			return nil, local
+		}
 		return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, Reason: GatewayFailureReason("grok_search_transport")}
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1557,25 +1517,39 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	hasAnyMapping := false
 
 	for _, acc := range accounts {
-		// Default passthrough accepts models independently of model_mapping, so a
-		// stale mapping on a passthrough account must not narrow the public list.
-		// Treat it like an unmapped account: skip its mapping here and let
-		// supplementUnmappedOpenAIModels contribute the default set. Mappings on
-		// the ordinary accounts in the same group still count.
-		if platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled() {
-			continue
-		}
-
+		// Passthrough accounts supplement the default catalog without hiding mapped
+		// models from other accounts. Group-scoped limits still bound discovery.
+		passthrough := platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled()
 		mapping := acc.GetModelMapping()
-		for model := range mapping {
-			// Accounts pulled in through mixed scheduling only contribute the
-			// models that belong to the listing platform (e.g. an antigravity
-			// account's claude-* mappings must not surface on a gemini group).
-			if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
-				continue
+		if !passthrough {
+			// An explicitly mapped catalog remains constrained even when the
+			// group restriction removes every entry: [] must not become the nil
+			// sentinel that asks handlers to publish the unrestricted defaults.
+			if len(mapping) > 0 {
+				hasAnyMapping = true
 			}
-			modelSet[model] = struct{}{}
-			hasAnyMapping = true
+			for model := range mapping {
+				if !acc.IsModelAllowedInGroup(groupID, model) {
+					continue
+				}
+				if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
+					continue
+				}
+				modelSet[model] = struct{}{}
+				hasAnyMapping = true
+			}
+		}
+		if passthrough || len(mapping) == 0 {
+			if len(acc.GroupAllowedModels(derefGroupID(groupID))) > 0 {
+				hasAnyMapping = true
+			}
+			for _, model := range groupAllowedConcreteModels(&acc, groupID) {
+				if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
+					continue
+				}
+				modelSet[model] = struct{}{}
+				hasAnyMapping = true
+			}
 		}
 	}
 
@@ -1602,7 +1576,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	sort.Strings(models)
 
 	if platform == PlatformOpenAI {
-		models = supplementUnmappedOpenAIModels(accounts, models)
+		models = supplementUnmappedOpenAIModels(accounts, groupID, models)
 		models = filterRetiredOpenAIModelIDs(accounts, models)
 		// nil means "use defaults" to listing callers; an empty filtered catalog
 		// must remain authoritative instead of resurrecting retired defaults.

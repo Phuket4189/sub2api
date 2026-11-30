@@ -37,10 +37,11 @@ type UpdateContentModerationEngineInput struct {
 }
 
 type ContentModerationEngineMeta struct {
-	Engine        string `json:"engine"`
-	Model         string `json:"model"`
-	RulesVersion  string `json:"rules_version"`
-	SkippedImages int    `json:"skipped_images"`
+	CyberEvidence *CyberEvidence `json:"cyber_evidence,omitempty"`
+	Engine        string         `json:"engine"`
+	Model         string         `json:"model"`
+	RulesVersion  string         `json:"rules_version"`
+	SkippedImages int            `json:"skipped_images"`
 }
 
 func moderationEngine(engine string) string {

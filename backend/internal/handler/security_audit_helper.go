@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -17,10 +18,11 @@ const securityAuditWSTurnContextKey = "sub2api.security_audit.ws_turn"
 const securityAuditWSDedupeContextKey = "sub2api.security_audit.ws_dedupe"
 
 type securityAuditWSDedupeEntry struct {
-	stage    string
-	turn     int
-	bodyHash [sha256.Size]byte
-	decision securityaudit.Decision
+	stage        string
+	turn         int
+	bodyHash     [sha256.Size]byte
+	decision     *securityaudit.Decision
+	auditEnabled bool
 }
 
 // cachesSecurityAuditCompletion reports whether a successful audit may be
@@ -48,82 +50,159 @@ func (h *GatewayHandler) checkSecurityAudit(c *gin.Context, reqLog *zap.Logger, 
 	if h == nil {
 		return nil
 	}
-	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http")
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http", h.securityPolicyService, h.userRequestTestForward)
 }
 
 func (h *OpenAIGatewayHandler) checkSecurityAudit(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte) *securityaudit.Decision {
 	if h == nil {
 		return nil
 	}
-	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http")
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http", h.securityPolicyService, h.userRequestTestForward)
 }
 
 func (h *OpenAIGatewayHandler) checkSecurityAuditStage(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) *securityaudit.Decision {
 	if h == nil {
 		return nil
 	}
-	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, stage)
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, stage, h.securityPolicyService, h.userRequestTestForward)
 }
 
-func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securityaudit.Coordinator, legacy *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) *securityaudit.Decision {
+func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securityaudit.Coordinator, legacy *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string, securityPolicy *service.SecurityPolicyService, forward *service.UserRequestTestForwardService) (result *securityaudit.Decision) {
 	if c == nil || c.Request == nil {
 		return nil
 	}
-	cacheCompletion := cachesSecurityAuditCompletion(stage)
-	if cacheCompletion {
-		if completed, exists := c.Get(securityAuditCompletedContextKey); exists && completed == true {
-			return nil
-		}
+	defer requesttiming.Observe(c.Request.Context(), "security_audit")()
+	pipeline := forward.Pipeline()
+	enabled := pipeline.AuditEnabled()
+	ctx := c.Request.Context()
+	// Preserve the source's group-policy precedence, including on cached HTTP requests.
+	if enabled && (legacy == nil || !legacy.UsesConsecutiveEnforcement(ctx)) {
+		result = checkGroupSecurityPolicy(c, securityPolicy, apiKey, protocol, model, body)
 	}
-	if coordinator == nil {
-		legacyDecision := runContentModeration(c, reqLog, legacy, apiKey, subject, protocol, model, body)
-		if legacyDecision == nil {
-			return nil
+	httpStage := cachesSecurityAuditCompletion(stage)
+	const guardrailHTTPBlock = "sub2api.security_audit.guardrail_block"
+	if httpStage {
+		if c.GetBool(securityAuditCompletedContextKey) {
+			return result
 		}
-		decision := securityaudit.Decision{Kind: securityaudit.DecisionAllow, HTTPStatus: http.StatusOK, AllowNextStage: true}
-		decision.Legacy = &securityaudit.LegacyDecision{
-			Allowed: legacyDecision.Allowed, Blocked: legacyDecision.Blocked, Flagged: legacyDecision.Flagged,
-			Message: legacyDecision.Message, StatusCode: legacyDecision.StatusCode,
-			ErrorCode: "content_policy_violation", Action: legacyDecision.Action,
+		if v, ok := c.Get(guardrailHTTPBlock); ok && enabled && result == nil {
+			d := v.(securityaudit.Decision)
+			return &d
 		}
-		if legacyDecision.Blocked {
-			decision.Kind, decision.HTTPStatus, decision.ErrorCode, decision.ClientMessage, decision.AllowNextStage = securityaudit.DecisionBlock, contentModerationStatus(legacyDecision), "content_policy_violation", legacyDecision.Message, false
-		}
-		if decision.AllowNextStage && cacheCompletion {
-			c.Set(securityAuditCompletedContextKey, true)
-		}
-		return &decision
 	}
 	request := buildSecurityAuditRequest(c, apiKey, subject, protocol, model, body, stage)
-	if isSecurityAuditWebSocketStage(request.Stage) {
-		if turnNo, ok := securityAuditWSTurn(c); ok {
-			bodyHash := sha256.Sum256(body)
-			if cached, exists := c.Get(securityAuditWSDedupeContextKey); exists {
-				if entry, ok := cached.(securityAuditWSDedupeEntry); ok &&
-					entry.stage == request.Stage && entry.turn == turnNo && entry.bodyHash == bodyHash {
-					decision := entry.decision
-					logSecurityAuditDone(reqLog, request, decision, true)
-					return &decision
-				}
+	turn, hasTurn := securityAuditWSTurn(c)
+	ws := hasTurn && isSecurityAuditWebSocketStage(request.Stage)
+	var hash [sha256.Size]byte
+	if ws {
+		hash = sha256.Sum256(body)
+		v, _ := c.Get(securityAuditWSDedupeContextKey)
+		if entry, ok := v.(securityAuditWSDedupeEntry); ok && result == nil && entry.stage == request.Stage && entry.turn == turn && entry.bodyHash == hash && entry.auditEnabled == enabled {
+			if entry.decision == nil {
+				return nil
 			}
-			logSecurityAuditStart(reqLog, request, len(body), false)
-			decision := coordinator.Check(c.Request.Context(), request)
-			if decision.Kind == securityaudit.DecisionAllow {
-				c.Set(securityAuditWSDedupeContextKey, securityAuditWSDedupeEntry{
-					stage: request.Stage, turn: turnNo, bodyHash: bodyHash, decision: decision,
-				})
-			}
-			logSecurityAuditDone(reqLog, request, decision, false)
-			return &decision
+			d := *entry.decision
+			logSecurityAuditDone(reqLog, request, d, true)
+			return &d
 		}
 	}
-	logSecurityAuditStart(reqLog, request, len(body), false)
-	decision := coordinator.Check(c.Request.Context(), request)
-	if decision.AllowNextStage && cacheCompletion {
-		c.Set(securityAuditCompletedContextKey, true)
+	if enabled && result == nil {
+		if coordinator != nil {
+			logSecurityAuditStart(reqLog, request, len(body), false)
+			d := coordinator.Check(ctx, request)
+			result = &d
+		} else {
+			result = sourceLegacyAudit(c, reqLog, legacy, apiKey, subject, protocol, model, body)
+		}
 	}
-	logSecurityAuditDone(reqLog, request, decision, false)
-	return &decision
+	var guard *service.TestForwardGuardrail
+	if enabled && (result == nil || result.AllowNextStage) {
+		guard = pipeline.BlockingReview(ctx, protocol, body)
+		if guard != nil && guard.Blocked {
+			block := securityaudit.Decision{Kind: securityaudit.DecisionBlock, HTTPStatus: http.StatusForbidden, ErrorCode: "content_policy_violation", ClientMessage: "内容安全审查拦截了该请求，请调整输入后重试", AllowNextStage: false}
+			if result != nil {
+				block.Legacy, block.Prompt = result.Legacy, result.Prompt
+			}
+			result = &block
+		}
+	}
+	blockedByModel := guard != nil && guard.Blocked
+	if httpStage {
+		if blockedByModel {
+			c.Set(guardrailHTTPBlock, *result)
+		} else if (result != nil && result.AllowNextStage) || (result == nil && (!enabled || legacy == nil || guard != nil)) {
+			c.Set(securityAuditCompletedContextKey, true)
+		}
+	}
+	if ws && (result == nil || result.Kind == securityaudit.DecisionAllow || blockedByModel) {
+		var cached *securityaudit.Decision
+		if result != nil {
+			d := *result
+			cached = &d
+		}
+		c.Set(securityAuditWSDedupeContextKey, securityAuditWSDedupeEntry{stage: request.Stage, turn: turn, bodyHash: hash, auditEnabled: enabled, decision: cached})
+	}
+	if result != nil {
+		logSecurityAuditDone(reqLog, request, *result, false)
+	}
+	if forward != nil {
+		if request.RequestID == "" {
+			request.RequestID = c.Writer.Header().Get("X-Request-Id")
+		}
+		record := testForwardAuditRecord(request, result)
+		if guard != nil {
+			record.Guardrail = *guard
+		}
+		pipeline.Observe(record, body)
+	}
+	return result
+}
+
+func sourceLegacyAudit(c *gin.Context, reqLog *zap.Logger, legacy *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte) *securityaudit.Decision {
+	l := runContentModeration(c, reqLog, legacy, apiKey, subject, protocol, model, body)
+	if l == nil {
+		return nil
+	}
+	d := securityaudit.Decision{Kind: securityaudit.DecisionAllow, HTTPStatus: http.StatusOK, AllowNextStage: true,
+		Legacy: &securityaudit.LegacyDecision{Allowed: l.Allowed, Blocked: l.Blocked, Flagged: l.Flagged, Message: l.Message, StatusCode: l.StatusCode, ErrorCode: "content_policy_violation", Action: l.Action}}
+	if l.Blocked {
+		d.Kind, d.HTTPStatus, d.ErrorCode, d.ClientMessage, d.AllowNextStage = securityaudit.DecisionBlock, contentModerationStatus(l), "content_policy_violation", l.Message, false
+	}
+	return &d
+}
+
+// Snapshot the completed production verdict; forwarding never participates in it.
+func testForwardAuditRecord(req securityaudit.Request, d *securityaudit.Decision) service.TestForwardRecord {
+	c := service.TestForwardCompliance{Compliant: true, DecisionKind: string(securityaudit.DecisionAllow), HTTPStatus: http.StatusOK}
+	if d != nil {
+		c.Compliant = d.Kind == securityaudit.DecisionAllow && d.AllowNextStage &&
+			(d.Legacy == nil || (!d.Legacy.Blocked && !d.Legacy.Flagged)) &&
+			(d.Prompt == nil || d.Prompt.Kind == securityaudit.DecisionAllow)
+		c.DecisionKind, c.HTTPStatus, c.ErrorCode, c.Reason = string(d.Kind), d.HTTPStatus, d.ErrorCode, d.ClientMessage
+		c.Blocked, c.Flagged = !d.AllowNextStage || d.Kind == securityaudit.DecisionBlock, d.Kind == securityaudit.DecisionFlag
+		if l := d.Legacy; l != nil {
+			c.Blocked, c.Flagged = c.Blocked || l.Blocked, c.Flagged || l.Flagged
+			c.Action = l.Action
+			if c.Reason == "" {
+				c.Reason = l.Message
+			}
+			if !c.Compliant && c.ErrorCode == "" {
+				c.ErrorCode = l.ErrorCode
+			}
+		}
+		if p := d.Prompt; p != nil {
+			c.Blocked, c.Flagged = c.Blocked || p.Kind == securityaudit.DecisionBlock, c.Flagged || p.Kind == securityaudit.DecisionFlag
+			if c.ErrorCode == "" {
+				c.ErrorCode = p.ErrorCode
+			}
+			if p.Result != nil && c.Action == "" {
+				c.Action = string(p.Result.Action)
+			}
+		}
+	}
+	return service.TestForwardRecord{RequestID: req.RequestID, EnforcementID: req.EnforcementID, UserID: req.UserID,
+		UserEmail: req.UserEmail, Username: req.Username, APIKeyID: req.APIKeyID, APIKeyName: req.APIKeyName, GroupID: req.GroupID,
+		GroupName: req.GroupName, Provider: req.Provider, Protocol: req.Protocol, Endpoint: req.Endpoint, Model: req.Model, Stage: req.Stage, Compliance: c}
 }
 
 func logSecurityAuditStart(reqLog *zap.Logger, request securityaudit.Request, bodyBytes int, cached bool) {
@@ -160,7 +239,7 @@ func securityAuditWSTurn(c *gin.Context) (int, bool) {
 func buildSecurityAuditRequest(c *gin.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) securityaudit.Request {
 	legacy := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
 	request := securityaudit.Request{
-		RequestID: legacy.RequestID, UserID: legacy.UserID, UserEmail: legacy.UserEmail,
+		EnforcementID: legacy.EnforcementID, RequestID: legacy.RequestID, UserID: legacy.UserID, UserEmail: legacy.UserEmail,
 		APIKeyID: legacy.APIKeyID, APIKeyName: legacy.APIKeyName, GroupID: cloneSecurityAuditGroupID(legacy.GroupID),
 		GroupName: legacy.GroupName, Provider: legacy.Provider, Endpoint: legacy.Endpoint,
 		Protocol: legacy.Protocol, Model: legacy.Model, Body: body, Stage: strings.TrimSpace(stage),

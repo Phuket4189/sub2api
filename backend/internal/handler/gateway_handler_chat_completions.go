@@ -31,6 +31,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 
+	c.Request = c.Request.WithContext(service.WithGroupFallback(c.Request.Context(), apiKey.Group))
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.chatCompletionsErrorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
@@ -174,10 +175,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	defer inflightRelease()
 
 	// Parse request for session hash
-	// body 已在本函数开头用 gjson.ValidBytes 校验过，之后只经过 sjson 改写
-	// （applyOpenAIReasoningEffortPolicyForRequest），合法性保持，因此跳过重复校验。
 	bodyRef := service.NewRequestBodyRef(body)
-	parsedReq, _ := service.ParseGatewayRequestValidated(bodyRef, "chat_completions")
+	parsedReq, _ := service.ParseGatewayRequest(bodyRef, "chat_completions")
 	if parsedReq == nil {
 		parsedReq = &service.ParsedRequest{Model: reqModel, Stream: reqStream, Body: bodyRef}
 	}
@@ -204,6 +203,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
+			if !c.Writer.Written() && service.ActivateGroupFallbackOnSelectionError(c.Request.Context(), err) {
+				continue
+			}
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.cc.account_select_aborted_client_disconnected", zap.Error(err))
 				return

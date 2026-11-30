@@ -1,8 +1,11 @@
 package domain
 
 import (
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -33,11 +36,26 @@ const (
 )
 
 var (
-	ErrAnnouncementNotFound      = infraerrors.NotFound("ANNOUNCEMENT_NOT_FOUND", "announcement not found")
-	ErrAnnouncementInvalidTarget = infraerrors.BadRequest("ANNOUNCEMENT_INVALID_TARGET", "invalid announcement targeting rules")
+	ErrAnnouncementNotFound             = infraerrors.NotFound("ANNOUNCEMENT_NOT_FOUND", "announcement not found")
+	ErrAnnouncementInvalidTarget        = infraerrors.BadRequest("ANNOUNCEMENT_INVALID_TARGET", "invalid announcement targeting rules")
+	ErrAnnouncementInvalidAdvertisement = infraerrors.BadRequest("ANNOUNCEMENT_ADVERTISEMENT_INVALID", "invalid announcement advertisement settings")
 )
 
+// AnnouncementAdvertisement uses the announcement title/content as its creative.
+// It is optional JSON metadata, so existing stored announcements need no migration.
+type AnnouncementAdvertisement struct {
+	Enabled         bool   `json:"enabled"`
+	Format          string `json:"format"`
+	LinkURL         string `json:"link_url,omitempty"`
+	LinkText        string `json:"link_text,omitempty"`
+	DurationSeconds int    `json:"duration_seconds"`
+	Priority        int    `json:"priority"`
+}
+
 type AnnouncementTargeting struct {
+	// PublicBanner explicitly opts unrestricted announcements into the public site banner.
+	PublicBanner  bool                       `json:"public_banner,omitempty"`
+	Advertisement *AnnouncementAdvertisement `json:"advertisement,omitempty"`
 	// AnyOf 表示 OR：任意一个条件组满足即可展示。
 	AnyOf []AnnouncementConditionGroup `json:"any_of,omitempty"`
 }
@@ -130,7 +148,34 @@ func (c AnnouncementCondition) Matches(balance float64, activeSubscriptionGroupI
 }
 
 func (t AnnouncementTargeting) NormalizeAndValidate() (AnnouncementTargeting, error) {
-	normalized := AnnouncementTargeting{AnyOf: make([]AnnouncementConditionGroup, 0, len(t.AnyOf))}
+	normalized := AnnouncementTargeting{PublicBanner: t.PublicBanner, AnyOf: make([]AnnouncementConditionGroup, 0, len(t.AnyOf))}
+	if t.PublicBanner && (len(t.AnyOf) > 0 || (t.Advertisement != nil && t.Advertisement.Enabled)) {
+		return AnnouncementTargeting{}, ErrAnnouncementInvalidTarget
+	}
+	if t.Advertisement != nil {
+		advertisement := *t.Advertisement
+		if advertisement.Enabled {
+			advertisement.Format = strings.ToLower(strings.TrimSpace(advertisement.Format))
+			if advertisement.Format == "" {
+				advertisement.Format = "markdown"
+			}
+			if advertisement.Format != "text" && advertisement.Format != "markdown" && advertisement.Format != "html" {
+				return AnnouncementTargeting{}, ErrAnnouncementInvalidAdvertisement
+			}
+			if advertisement.DurationSeconds == 0 {
+				advertisement.DurationSeconds = 8
+			}
+			if advertisement.DurationSeconds < 3 || advertisement.DurationSeconds > 60 || advertisement.Priority < 0 || advertisement.Priority > 1000 {
+				return AnnouncementTargeting{}, ErrAnnouncementInvalidAdvertisement
+			}
+			advertisement.LinkText = strings.TrimSpace(advertisement.LinkText)
+			if utf8.RuneCountInString(advertisement.LinkText) > 60 || !validAdvertisementLink(advertisement.LinkURL) {
+				return AnnouncementTargeting{}, ErrAnnouncementInvalidAdvertisement
+			}
+			advertisement.LinkURL = strings.TrimSpace(advertisement.LinkURL)
+		}
+		normalized.Advertisement = &advertisement
+	}
 
 	// 允许空 targeting（展示给所有用户）
 	if len(t.AnyOf) == 0 {
@@ -173,6 +218,35 @@ func (t AnnouncementTargeting) NormalizeAndValidate() (AnnouncementTargeting, er
 	}
 
 	return normalized, nil
+}
+
+func validAdvertisementLink(raw string) bool {
+	// Check before trimming so tabs/newlines cannot hide an unsafe scheme.
+	unsafe := func(value string) bool {
+		return strings.ContainsRune(value, '\\') || strings.ContainsFunc(value, unicode.IsControl)
+	}
+	if unsafe(raw) {
+		return false
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 2048 || strings.HasPrefix(raw, "//") {
+		return false
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || unsafe(decoded) || strings.HasPrefix(decoded, "//") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User != nil {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") {
+		return parsed.Scheme == "" && parsed.Host == "" && parsed.Opaque == ""
+	}
+	return (strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) && parsed.Hostname() != "" && parsed.Opaque == ""
 }
 
 func (c AnnouncementCondition) validate() error {

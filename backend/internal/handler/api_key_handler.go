@@ -332,9 +332,22 @@ func (h *APIKeyHandler) GetAvailableGroups(c *gin.Context) {
 		return
 	}
 
+	policy, policyErr := h.apiKeyService.OperatingSettings().GetOperatingPolicy(c.Request.Context())
+	if policyErr != nil {
+		response.Error(c, 503, "运营策略读取失败")
+		return
+	}
+	region, policyErr := h.apiKeyService.OperatingSettings().OperatingRegion(c.Request.Context(), policy, subject.UserID)
+	if policyErr != nil {
+		response.Error(c, 503, "区域设置读取失败")
+		return
+	}
 	out := make([]dto.Group, 0, len(groups))
 	for i := range groups {
-		out = append(out, *dto.GroupFromService(&groups[i]).Localized(c.GetHeader("Accept-Language")))
+		item := dto.GroupFromService(&groups[i]).Localized(c.GetHeader("Accept-Language"))
+		access := policy.GroupAccess(region, groups[i].ID)
+		item.OperatingAccess = &access
+		out = append(out, *item)
 	}
 	response.Success(c, out)
 }

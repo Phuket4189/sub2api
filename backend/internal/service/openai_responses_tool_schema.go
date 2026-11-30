@@ -2,7 +2,6 @@ package service
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,7 +86,7 @@ func sanitizeOpenAIResponsesToolSchemaPatterns(body []byte) ([]byte, bool, error
 // oneOf/anyOf. Other missing types and nested property schemas are left
 // unchanged.
 func sanitizeOpenAIResponsesToolParameterTypes(body []byte) ([]byte, bool, error) {
-	if len(body) == 0 || !openAIResponsesBodyMayNeedToolParameterRepair(body) {
+	if len(body) == 0 {
 		return body, false, nil
 	}
 	return sanitizeOpenAIResponsesToolSchemas(body, openAIResponsesToolSchemaOptions{
@@ -97,85 +96,31 @@ func sanitizeOpenAIResponsesToolParameterTypes(body []byte) ([]byte, bool, error
 	})
 }
 
-var (
-	openAIResponsesNullLiteral = []byte("null")
-	// Short needles on purpose: bytes.Contains switches to a much slower
-	// algorithm for longer needles (a quoted 7-byte key costs ~12x a 5-byte one)
-	// and these run on every request.
-	openAIResponsesOneOfHint         = []byte("oneOf")
-	openAIResponsesAnyOfHint         = []byte("anyOf")
-	openAIResponsesRegexGroupBytes   = []byte("(?")
-	openAIResponsesJSONUnicodeEscape = []byte(`\u`)
-	// Any escaped spelling of an ASCII letter is \u00XX, so this also stands in
-	// for a union keyword written that way.
-	openAIResponsesUnicodeLetterEscape = []byte(`\u00`)
-	openAIResponsesJSONBackslashPair   = []byte(`\\`)
-)
-
-// openAIResponsesBodyMayNeedToolParameterRepair is a necessary condition for
-// sanitizeOpenAIResponsesToolParameterTypes to change anything.
-//
-// Every repair reads either a literal null value (type / required), which the
-// JSON grammar cannot spell with escapes, or a oneOf/anyOf union. The union
-// repair first accepts a parameters object that contains "oneOf", "anyOf" or
-// any backslash at all, then decides on the decoded keys - so a union keyword
-// written as "one\u004ff" also qualifies. Any escaped spelling of an ASCII
-// letter is a \u00XX escape, which is what the last needle covers.
-func openAIResponsesBodyMayNeedToolParameterRepair(body []byte) bool {
-	return bytes.Contains(body, openAIResponsesNullLiteral) ||
-		bytes.Contains(body, openAIResponsesOneOfHint) ||
-		bytes.Contains(body, openAIResponsesAnyOfHint) ||
-		bytes.Contains(body, openAIResponsesUnicodeLetterEscape)
-}
-
-// openAIResponsesBodyMayContainUnsupportedRegex is a necessary condition for
-// sanitizeOpenAIResponsesToolSchemaPatterns to change anything. It is
-// deliberately much narrower than "the body contains a parenthesis": prose,
-// descriptions and code samples contain those constantly, so that test passed
-// on nearly every request and made this pass walk every request body.
 func openAIResponsesBodyMayContainUnsupportedRegex(body []byte) bool {
-	// hasUnsupportedOpenAIRegexPattern 只有三种触发方式，这里逐一给出必要字节条件：
-	//
-	//   1. 一个反斜杠后跟了非白名单的字母；
-	//   2. 字符串以反斜杠结尾；
-	//   3. 分组语法 "(?"。
-	//
-	// 前两种都需要解码后的反斜杠，而 JSON 里它只能写成 "\\" 或 \u005c。
-	// 第三种里 "(" 和 "?" 各自都可能是转义写法。
-	if bytes.Contains(body, openAIResponsesJSONBackslashPair) {
+	// An opening parenthesis may be literal or encoded as JSON's canonical
+	// Unicode escape. A backslash inside a JSON string is escaped as \\, so the
+	// sequence \\<letter> exposes the decoded regex escape without parsing.
+	if bytes.Contains(body, []byte("(")) || bytes.Contains(body, []byte(`\u0028`)) ||
+		bytes.Contains(body, []byte(`\u005c`)) || bytes.Contains(body, []byte(`\u005C`)) {
 		return true
 	}
-	if bytes.Contains(body, openAIResponsesRegexGroupBytes) {
-		return true
+	for i := 0; i+2 < len(body); i++ {
+		if body[i] != '\\' || body[i+1] != '\\' {
+			continue
+		}
+		escaped := body[i+2]
+		if isASCIILetter(escaped) && !pythonRegexEscapeAllowed(escaped) {
+			return true
+		}
 	}
-	if !bytes.Contains(body, openAIResponsesJSONUnicodeEscape) {
-		return false
-	}
-	// 任何 \u00XX 转义都可能写成上述三种形态里的括号、问号或反斜杠。
-	return bytes.Contains(body, openAIResponsesUnicodeLetterEscape)
-}
-
-// openAIResponsesJSONPatternIsUnsupported reports whether a JSON string span
-// (quotes included) decodes to a pattern Python re rejects. Spans without an
-// escape - the overwhelming majority - are checked in place, so the common
-// "many tools, no bad patterns" body neither decodes nor allocates per pattern.
-func openAIResponsesJSONPatternIsUnsupported(raw []byte) bool {
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return false
-	}
-	inner := raw[1 : len(raw)-1]
-	if bytes.IndexByte(inner, '\\') < 0 {
-		return hasUnsupportedOpenAIRegexPattern(inner)
-	}
-	decoded, err := decodeOpenAIResponsesJSONString(raw)
-	return err == nil && hasUnsupportedOpenAIRegexPattern([]byte(decoded))
+	return false
 }
 
 // hasUnsupportedOpenAIRegexPattern reports whether Python re rejects pattern.
 // OpenAI validates tool-schema patterns with Python re, which supports neither
 // lookaround nor the .NET/Java (?<name>...) and (?'name'...) group forms, and
 // reserves unknown ASCII-letter escapes such as \p and \R.
-func hasUnsupportedOpenAIRegexPattern(pattern []byte) bool {
+func hasUnsupportedOpenAIRegexPattern(pattern string) bool {
 	inCharacterClass := false
 	for i := 0; i < len(pattern); i++ {
 		switch pattern[i] {
@@ -286,10 +231,10 @@ func sanitizeOpenAIResponsesToolSchemas(
 	if p.pos != len(body) {
 		return nil, false, fmt.Errorf("sanitize OpenAI Responses tool schemas: trailing data at byte %d", p.pos)
 	}
+	if !json.Valid(body) {
+		return nil, false, fmt.Errorf("sanitize OpenAI Responses tool schemas: invalid JSON")
+	}
 	if len(p.edits) == 0 {
-		// The walk above already rejected everything encoding/json rejects, so a
-		// clean parse needs no second full-body validation. When there are edits
-		// the result is validated after patching.
 		return body, false, nil
 	}
 	return applyOpenAIResponsesToolSchemaEdits(body, p.edits)
@@ -324,11 +269,7 @@ func (p *openAIResponsesToolSchemaParser) parseValue(
 		case "additional_tools":
 			context = openAIResponsesToolSchemaToolCarrier
 		default:
-			// Nothing inside this item can be edited, so the probe walk is the
-			// whole job: reuse where it stopped instead of walking the item a
-			// second time just to skip it. Messages dominate input history.
-			p.pos = probe.pos
-			return nil
+			context = openAIResponsesToolSchemaSkip
 		}
 	}
 	switch p.body[p.pos] {
@@ -378,7 +319,7 @@ func (p *openAIResponsesToolSchemaParser) parseObject(
 		if err != nil {
 			return err
 		}
-		key := newOpenAIResponsesJSONKey(p.body[keyStart:keyEnd])
+		key := p.body[keyStart:keyEnd]
 		p.skipWhitespace()
 		if !p.consume(':') {
 			return p.syntaxError("expected colon")
@@ -394,26 +335,26 @@ func (p *openAIResponsesToolSchemaParser) parseObject(
 		p.skipWhitespace()
 
 		deleteMember := false
-		if context == openAIResponsesToolSchemaTypeProbe && key.is("type") {
+		if context == openAIResponsesToolSchemaTypeProbe && openAIResponsesJSONStringEquals(key, "type") {
 			if value, ok := decodeOpenAIResponsesJSONStringValue(p.body[valueStart:valueEnd]); ok {
 				p.probeType = strings.TrimSpace(value)
 			}
 		}
 		if (context == openAIResponsesToolSchemaTool || context == openAIResponsesToolSchemaFunction) &&
-			key.is("parameters") {
+			openAIResponsesJSONStringEquals(key, "parameters") {
 			parameterCount++
 			parameterValueStart = valueStart
 			parameterValueEnd = valueEnd
 		}
 		if p.options.removeUnsupportedRegexPatterns {
-			if context == openAIResponsesToolSchema && key.is("patternProperties") {
+			if context == openAIResponsesToolSchema && openAIResponsesJSONStringEquals(key, "patternProperties") {
 				// The child parser records how many keys it had to remove. A
 				// closed sibling object must be reopened in that case.
 				if p.patternPropertiesDrops[valueStart] > 0 {
 					lostPatternProperty = true
 				}
 			}
-			if context == openAIResponsesToolSchema && key.is("additionalProperties") &&
+			if context == openAIResponsesToolSchema && openAIResponsesJSONStringEquals(key, "additionalProperties") &&
 				!bytes.Equal(p.body[valueStart:valueEnd], []byte("true")) {
 				// Defer the edit: patternProperties may appear after this
 				// member, and only actual key removal requires reopening.
@@ -423,14 +364,15 @@ func (p *openAIResponsesToolSchemaParser) parseObject(
 					replacement: "true",
 				})
 			}
-			if context == openAIResponsesToolSchema && key.is("pattern") {
-				if openAIResponsesJSONPatternIsUnsupported(p.body[valueStart:valueEnd]) {
+			if context == openAIResponsesToolSchema && openAIResponsesJSONStringEquals(key, "pattern") {
+				if pattern, ok := decodeOpenAIResponsesJSONStringValue(p.body[valueStart:valueEnd]); ok && hasUnsupportedOpenAIRegexPattern(pattern) {
 					deleteMember = true
 				}
 			}
-			if context == openAIResponsesToolSchemaPatternPropertiesMap &&
-				openAIResponsesJSONPatternIsUnsupported(key.raw) {
-				deleteMember = true
+			if context == openAIResponsesToolSchemaPatternPropertiesMap {
+				if pattern, ok := decodeOpenAIResponsesJSONStringValue(key); ok && hasUnsupportedOpenAIRegexPattern(pattern) {
+					deleteMember = true
+				}
 			}
 		}
 		// JSON Schema requires "required" to be an array. Clients occasionally emit
@@ -438,11 +380,11 @@ func (p *openAIResponsesToolSchemaParser) parseObject(
 		// "required" is the semantic equivalent of an empty one, so dropping the
 		// member preserves the client's intent while satisfying strict validators.
 		if context == openAIResponsesToolSchema && p.options.dropNullRequired &&
-			key.is("required") &&
+			openAIResponsesJSONStringEquals(key, "required") &&
 			bytes.Equal(p.body[valueStart:valueEnd], []byte("null")) {
 			deleteMember = true
 		}
-		if context == openAIResponsesToolSchema && schemaRoot && key.is("type") {
+		if context == openAIResponsesToolSchema && schemaRoot && openAIResponsesJSONStringEquals(key, "type") {
 			// Duplicate JSON keys have parser-dependent effective values. Repair a
 			// root type only when it is unique rather than choosing a winner and
 			// potentially changing the client's effective schema.
@@ -628,95 +570,52 @@ func (p *openAIResponsesToolSchemaParser) parseArray(
 	}
 }
 
-// openAIResponsesJSONKey is one object member name, prepared for repeated
-// comparison. parseObject tests the same key against a dozen candidate names,
-// so the escape question is answered once here instead of rescanning the span
-// on every comparison.
-type openAIResponsesJSONKey struct {
-	raw   []byte
-	inner []byte
-	plain bool
-}
-
-func newOpenAIResponsesJSONKey(raw []byte) openAIResponsesJSONKey {
-	key := openAIResponsesJSONKey{raw: raw}
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return key
-	}
-	key.inner = raw[1 : len(raw)-1]
-	key.plain = bytes.IndexByte(key.inner, '\\') < 0
-	return key
-}
-
-// is reports whether the member name equals want. A key carrying an escape
-// decodes to fewer bytes than it occupies, so an escape-free span can be
-// compared in place; only escaped spellings need to be decoded.
-func (k openAIResponsesJSONKey) is(want string) bool {
-	if k.inner == nil {
-		return false
-	}
-	if k.plain {
-		return len(k.inner) == len(want) && string(k.inner) == want
-	}
-	decoded, err := decodeOpenAIResponsesJSONString(k.raw)
-	return err == nil && decoded == want
-}
-
-func (k openAIResponsesJSONKey) isAny(candidates ...string) bool {
-	for _, candidate := range candidates {
-		if k.is(candidate) {
-			return true
-		}
-	}
-	return false
-}
-
 func openAIResponsesToolSchemaChildContext(
-	context openAIResponsesToolSchemaContext, key openAIResponsesJSONKey,
+	context openAIResponsesToolSchemaContext, key []byte,
 ) (openAIResponsesToolSchemaContext, bool) {
 	switch context {
 	case openAIResponsesToolSchemaDocument:
 		switch {
-		case key.is("tools"):
+		case openAIResponsesJSONStringEquals(key, "tools"):
 			return openAIResponsesToolSchemaTools, false
-		case key.is("input"):
+		case openAIResponsesJSONStringEquals(key, "input"):
 			return openAIResponsesToolSchemaInput, false
 		}
 	case openAIResponsesToolSchemaTool:
 		switch {
 		// Anthropic Messages carries the same JSON Schema under input_schema, so
 		// /v1/messages tools must reach the sanitizer too.
-		case key.isAny("parameters", "input_schema"):
+		case openAIResponsesJSONStringMatchesAny(key, "parameters", "input_schema"):
 			return openAIResponsesToolSchema, true
-		case key.is("function"):
+		case openAIResponsesJSONStringEquals(key, "function"):
 			return openAIResponsesToolSchemaFunction, false
-		case key.is("tools"):
+		case openAIResponsesJSONStringEquals(key, "tools"):
 			return openAIResponsesToolSchemaTools, false
 		}
 	case openAIResponsesToolSchemaToolCarrier:
-		if key.is("tools") {
+		if openAIResponsesJSONStringEquals(key, "tools") {
 			return openAIResponsesToolSchemaTools, false
 		}
 	case openAIResponsesToolSchemaFunction:
 		switch {
-		case key.is("parameters"):
+		case openAIResponsesJSONStringEquals(key, "parameters"):
 			return openAIResponsesToolSchema, true
-		case key.is("tools"):
+		case openAIResponsesJSONStringEquals(key, "tools"):
 			return openAIResponsesToolSchemaTools, false
 		}
 	case openAIResponsesToolSchema:
 		switch {
-		case key.isAny(
+		case openAIResponsesJSONStringMatchesAny(key,
 			"additionalProperties", "additionalItems", "contains", "not", "if", "then", "else",
 			"propertyNames", "unevaluatedProperties", "unevaluatedItems", "contentSchema"):
 			return openAIResponsesToolSchema, false
-		case key.is("items"):
+		case openAIResponsesJSONStringEquals(key, "items"):
 			return openAIResponsesToolSchemaOrArray, false
-		case key.isAny("anyOf", "oneOf", "allOf", "prefixItems"):
+		case openAIResponsesJSONStringMatchesAny(key, "anyOf", "oneOf", "allOf", "prefixItems"):
 			return openAIResponsesToolSchemaArray, false
-		case key.is("patternProperties"):
+		case openAIResponsesJSONStringEquals(key, "patternProperties"):
 			return openAIResponsesToolSchemaPatternPropertiesMap, false
-		case key.isAny(
+		case openAIResponsesJSONStringMatchesAny(key,
 			"properties", "$defs", "definitions", "dependentSchemas", "dependencies"):
 			return openAIResponsesToolSchemaMap, false
 		}
@@ -732,14 +631,7 @@ func (p *openAIResponsesToolSchemaParser) parseString() (int, int, error) {
 	}
 	start := p.pos
 	p.pos++
-	for {
-		// Skip the plain run in word-sized steps: string payloads dominate large
-		// request bodies, and a byte-at-a-time walk here was the bulk of the
-		// cost of the whole sanitizer.
-		p.pos += openAIResponsesJSONPlainStringRun(p.body[p.pos:])
-		if p.pos >= len(p.body) {
-			return 0, 0, p.syntaxError("unterminated string")
-		}
+	for p.pos < len(p.body) {
 		switch p.body[p.pos] {
 		case '"':
 			p.pos++
@@ -760,51 +652,20 @@ func (p *openAIResponsesToolSchemaParser) parseString() (int, int, error) {
 					}
 				}
 				p.pos += 5
+				continue
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 				p.pos++
 			default:
 				return 0, 0, p.syntaxError("invalid string escape")
 			}
 		default:
-			// Everything else that ends the plain run is a control byte.
-			return 0, 0, p.syntaxError("control character in string")
+			if p.body[p.pos] < 0x20 {
+				return 0, 0, p.syntaxError("control character in string")
+			}
+			p.pos++
 		}
 	}
-}
-
-const (
-	openAIResponsesSWARByteOnes = 0x0101010101010101
-	openAIResponsesSWARHighBits = 0x8080808080808080
-)
-
-// openAIResponsesJSONWordHasZeroByte reports whether any byte of word is 0x00.
-func openAIResponsesJSONWordHasZeroByte(word uint64) bool {
-	return (word-openAIResponsesSWARByteOnes)&^word&openAIResponsesSWARHighBits != 0
-}
-
-// openAIResponsesJSONPlainStringRun returns the length of the leading run of
-// bytes in bulk that can be copied through a JSON string verbatim: no closing
-// quote, no escape backslash and no control byte. Those three are exactly the
-// bytes parseString has to stop at.
-func openAIResponsesJSONPlainStringRun(bulk []byte) int {
-	offset := 0
-	for ; offset+8 <= len(bulk); offset += 8 {
-		word := binary.LittleEndian.Uint64(bulk[offset:])
-		// '"' and '\\' are found by zero-byte detection on the XOR, which flags
-		// a whole word at once; (value & 0xE0) == 0 means value < 0x20.
-		if openAIResponsesJSONWordHasZeroByte(word^0x2222222222222222) ||
-			openAIResponsesJSONWordHasZeroByte(word^0x5c5c5c5c5c5c5c5c) ||
-			openAIResponsesJSONWordHasZeroByte(word&0xe0e0e0e0e0e0e0e0) {
-			break
-		}
-	}
-	for ; offset < len(bulk); offset++ {
-		value := bulk[offset]
-		if value == '"' || value == '\\' || value < 0x20 {
-			break
-		}
-	}
-	return offset
+	return 0, 0, p.syntaxError("unterminated string")
 }
 
 func isOpenAIResponsesJSONHexDigit(value byte) bool {
@@ -904,6 +765,26 @@ func decodeOpenAIResponsesJSONString(raw []byte) (string, error) {
 		return "", err
 	}
 	return decoded, nil
+}
+
+func openAIResponsesJSONStringEquals(raw []byte, want string) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	if !bytes.Contains(raw, []byte{'\\'}) {
+		return bytes.Equal(raw[1:len(raw)-1], []byte(want))
+	}
+	decoded, err := decodeOpenAIResponsesJSONString(raw)
+	return err == nil && decoded == want
+}
+
+func openAIResponsesJSONStringMatchesAny(raw []byte, candidates ...string) bool {
+	for _, candidate := range candidates {
+		if openAIResponsesJSONStringEquals(raw, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeOpenAIResponsesJSONStringValue(raw []byte) (string, bool) {

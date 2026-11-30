@@ -45,6 +45,7 @@ type contentModerationConfigRequest struct {
 	BlockMessage         *string             `json:"block_message"`
 	EmailOnHit           *bool               `json:"email_on_hit"`
 	AutoBanEnabled       *bool               `json:"auto_ban_enabled"`
+	BanCountMode         *string             `json:"ban_count_mode"`
 	BanThreshold         *int                `json:"ban_threshold"`
 	ViolationWindowHours *int                `json:"violation_window_hours"`
 	// cyber_policy 命中是否排除出自动封号计数；前端 RiskControlView 已发送该字段，
@@ -57,6 +58,14 @@ type contentModerationConfigRequest struct {
 	BlockedKeywords                *[]string                             `json:"blocked_keywords"`
 	KeywordBlockingMode            *string                               `json:"keyword_blocking_mode"`
 	ModelFilter                    *service.ContentModerationModelFilter `json:"model_filter"`
+	// 本地 Cyber 守卫：先于上游转发生效，避免上游判定违规并处罚账号。
+	CyberGuardEnabled       *bool     `json:"cyber_guard_enabled"`
+	CyberGuardMode          *string   `json:"cyber_guard_mode"`
+	CyberGuardMinScore      *int      `json:"cyber_guard_min_score"`
+	CyberGuardExtraKeywords *[]string `json:"cyber_guard_extra_keywords"`
+	JailbreakGuardEnabled   *bool     `json:"jailbreak_guard_enabled"`
+	JailbreakGuardMode      *string   `json:"jailbreak_guard_mode"`
+	JailbreakGuardMinScore  *int      `json:"jailbreak_guard_min_score"`
 }
 
 type contentModerationAPIKeyTestRequest struct {
@@ -114,6 +123,7 @@ func (h *ContentModerationHandler) UpdateConfig(c *gin.Context) {
 		BlockMessage:                   req.BlockMessage,
 		EmailOnHit:                     req.EmailOnHit,
 		AutoBanEnabled:                 req.AutoBanEnabled,
+		BanCountMode:                   req.BanCountMode,
 		BanThreshold:                   req.BanThreshold,
 		ViolationWindowHours:           req.ViolationWindowHours,
 		CyberPolicyExcludeFromBanCount: req.CyberPolicyExcludeFromBanCount,
@@ -124,6 +134,13 @@ func (h *ContentModerationHandler) UpdateConfig(c *gin.Context) {
 		BlockedKeywords:                req.BlockedKeywords,
 		KeywordBlockingMode:            req.KeywordBlockingMode,
 		ModelFilter:                    req.ModelFilter,
+		CyberGuardEnabled:              req.CyberGuardEnabled,
+		CyberGuardMode:                 req.CyberGuardMode,
+		CyberGuardMinScore:             req.CyberGuardMinScore,
+		CyberGuardExtraKeywords:        req.CyberGuardExtraKeywords,
+		JailbreakGuardEnabled:          req.JailbreakGuardEnabled,
+		JailbreakGuardMode:             req.JailbreakGuardMode,
+		JailbreakGuardMinScore:         req.JailbreakGuardMinScore,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)

@@ -404,6 +404,7 @@ func SanitizeOpsErrorBodyForQueue(raw string) (string, bool) {
 // SanitizeOpsUpstreamErrorsForQueue bounds and serializes attempt-level data
 // before the entry can consume asynchronous queue capacity.
 func SanitizeOpsUpstreamErrorsForQueue(entry *OpsInsertErrorLogInput) error {
+	sanitizeOpsEntryText(entry)
 	return sanitizeOpsUpstreamErrors(entry)
 }
 
@@ -511,6 +512,7 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		break
 	}
 
+	sanitizeOpsEntryText(entry)
 	// Sanitize + truncate error_body to avoid storing sensitive data.
 	if strings.TrimSpace(entry.ErrorBody) != "" {
 		sanitized, _ := sanitizeErrorBodyForStorage(entry.ErrorBody, opsMaxStoredErrorBodyBytes)
@@ -598,7 +600,7 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 		out.AccountName = truncateString(strings.TrimSpace(out.AccountName), 128)
 		out.ProxyName = truncateString(strings.TrimSpace(out.ProxyName), 128)
 		out.UpstreamRequestID = truncateString(strings.TrimSpace(out.UpstreamRequestID), 128)
-		out.UpstreamURL = truncateString(strings.TrimSpace(out.UpstreamURL), urlMaxLen)
+		out.UpstreamURL = truncateString(opsMetadataOnlyURL(out.UpstreamURL), urlMaxLen)
 		if body := strings.TrimSpace(out.UpstreamResponseBody); keepBody && body != "" {
 			out.UpstreamResponseBody, _ = sanitizeErrorBodyForStorage(body, OpsErrorLogQueueBodyMaxBytes)
 		} else {
@@ -619,7 +621,7 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 			out.AtUnixMs = 0
 		}
 
-		msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(out.Message))
+		msg := opsMetadataOnlyMessage(out.Message)
 		msg = truncateString(msg, messageMaxLen)
 		out.Message = msg
 
@@ -768,6 +770,14 @@ func (s *OpsService) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorLo
 // GetUserErrorRequestDetail 返回某用户自己某条错误请求的脱敏详情(含 error_body)。
 // 安全:强制按用户归属校验;非本人记录一律返回 NotFound(不泄露存在性)。
 func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id int64) (*UserErrorRequestDetail, error) {
+	detail, err := s.getOwnedErrorRequestDetail(ctx, userID, id)
+	if err != nil {
+		return nil, err
+	}
+	return ToUserErrorRequestDetail(detail), nil
+}
+
+func (s *OpsService) getOwnedErrorRequestDetail(ctx context.Context, userID, id int64) (*OpsErrorLogDetail, error) {
 	if s.opsRepo == nil {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
@@ -782,11 +792,11 @@ func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id i
 		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
 	}
 	// 归属只能由通过鉴权时写入的 user_id 确定。
-	ownedDirectly := detail.UserID != nil && *detail.UserID == userID
+	ownedDirectly := detail != nil && detail.UserID != nil && *detail.UserID == userID
 	if !ownedDirectly {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
-	return ToUserErrorRequestDetail(detail), nil
+	return detail, nil
 }
 
 func (s *OpsService) UpdateErrorResolution(ctx context.Context, errorID int64, resolved bool, resolvedByUserID *int64) error {
@@ -810,77 +820,7 @@ func (s *OpsService) UpdateErrorResolution(ctx context.Context, errorID int64, r
 }
 
 func sanitizeAndTrimJSONPayload(raw []byte, maxBytes int) (jsonString string, truncated bool, bytesLen int) {
-	bytesLen = len(raw)
-	if len(raw) == 0 {
-		return "", false, 0
-	}
-
-	var decoded any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		// If it is not valid JSON, fall back to the caller's non-JSON handling.
-		return "", false, bytesLen
-	}
-
-	decoded = redactSensitiveJSON(decoded)
-
-	encoded, err := json.Marshal(decoded)
-	if err != nil {
-		return "", false, bytesLen
-	}
-	if len(encoded) <= maxBytes {
-		return string(encoded), false, bytesLen
-	}
-
-	// Trim conversation history to keep the most recent context.
-	if root, ok := decoded.(map[string]any); ok {
-		if trimmed, ok := trimConversationArrays(root, maxBytes); ok {
-			encoded2, err2 := json.Marshal(trimmed)
-			if err2 == nil && len(encoded2) <= maxBytes {
-				return string(encoded2), true, bytesLen
-			}
-			// Fallthrough: keep shrinking.
-			decoded = trimmed
-		}
-
-		essential := shrinkToEssentials(root)
-		encoded3, err3 := json.Marshal(essential)
-		if err3 == nil && len(encoded3) <= maxBytes {
-			return string(encoded3), true, bytesLen
-		}
-	}
-
-	// Last resort: keep JSON shape but drop big fields.
-	// This avoids downstream code that expects certain top-level keys from crashing.
-	if root, ok := decoded.(map[string]any); ok {
-		placeholder := shallowCopyMap(root)
-		placeholder["payload_truncated"] = true
-
-		// Replace potentially huge arrays/strings, but keep the keys present.
-		for _, k := range []string{"messages", "contents", "input", "prompt"} {
-			if _, exists := placeholder[k]; exists {
-				placeholder[k] = []any{}
-			}
-		}
-		for _, k := range []string{"text"} {
-			if _, exists := placeholder[k]; exists {
-				placeholder[k] = ""
-			}
-		}
-
-		encoded4, err4 := json.Marshal(placeholder)
-		if err4 == nil {
-			if len(encoded4) <= maxBytes {
-				return string(encoded4), true, bytesLen
-			}
-		}
-	}
-
-	// Final fallback: minimal valid JSON.
-	encoded4, err4 := json.Marshal(map[string]any{"payload_truncated": true})
-	if err4 != nil {
-		return "", true, bytesLen
-	}
-	return string(encoded4), true, bytesLen
+	return metadataOnlyOpsBody(string(raw), maxBytes)
 }
 
 func redactSensitiveJSON(v any) any {
@@ -1114,19 +1054,6 @@ func shallowCopyMap(m map[string]any) map[string]any {
 }
 
 func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, truncated bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", false
-	}
-
-	// Prefer JSON-safe sanitization when possible.
-	if out, trunc, _ := sanitizeAndTrimJSONPayload([]byte(raw), maxBytes); out != "" {
-		return out, trunc
-	}
-
-	// Non-JSON: best-effort truncate.
-	if maxBytes > 0 && len(raw) > maxBytes {
-		return truncateString(raw, maxBytes), true
-	}
-	return raw, false
+	sanitized, truncated, _ = metadataOnlyOpsBody(raw, maxBytes)
+	return sanitized, truncated
 }

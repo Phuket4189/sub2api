@@ -34,10 +34,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	attempt int,
 	lastFailureReason string,
 	agentTaskRecoveryTried *bool,
-) (*OpenAIForwardResult, error) {
+) (trafficResult *OpenAIForwardResult, trafficErr error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
 	}
+	ctx, permit, admissionErr := beginAccountTrafficTurn(ctx, s.httpUpstream, account)
+	if admissionErr != nil {
+		return nil, admissionErr
+	}
+	defer func() { finishAccountTrafficTurn(permit, trafficErr) }()
 	responseModelObserver := &upstreamResponseModelObserver{}
 
 	wsURL, err := s.buildOpenAIResponsesWSURL(account)
@@ -63,7 +68,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	)
 
 	payload := s.buildOpenAIWSCreatePayload(reqBody, account)
-	payloadStrategy, removedKeys := applyOpenAIWSRetryPayloadStrategy(payload, attempt)
+	payloadStrategy := "mode1_preserve"
+	var removedKeys []string
+	if !isMode1ProtectionEnabled(account) {
+		payloadStrategy, removedKeys = applyOpenAIWSRetryPayloadStrategy(payload, attempt)
+	}
 	turnState := ""
 	turnMetadata := ""
 	if c != nil && c.Request != nil {
@@ -72,6 +81,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	setOpenAIWSTurnMetadata(payload, turnMetadata)
 	applyStagedCodexFingerprintClientMetadata(c, account, payload)
+	if err := validateMode1StagedRequest(c, account, payloadAsJSONBytes(payload)); err != nil {
+		return nil, err
+	}
 	previousResponseID := openAIWSPayloadString(payload, "previous_response_id")
 	previousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	promptCacheKey := strings.TrimSpace(clientPromptCacheKey)
@@ -389,17 +401,30 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	readTimeout := s.openAIWSReadTimeout()
 	upstreamReadCtx := ctx
 	upstreamReadDetached := false
+	var releaseDetachedRead context.CancelFunc
+	defer func() {
+		if releaseDetachedRead != nil {
+			releaseDetachedRead()
+		}
+	}()
 	clientRequestCanceled := func() bool {
-		return ctx != nil && errors.Is(ctx.Err(), context.Canceled)
+		return openAIWSClientRequestCanceled(ctx, c)
 	}
 	markClientDisconnected := func(cause string) {
+		if groupFallbackAttemptTimedOut(ctx) {
+			return
+		}
 		if clientDisconnected {
 			return
 		}
 		clientDisconnected = true
 		clientDisconnectDrainStartedAt = time.Now()
-		if !upstreamReadDetached {
-			upstreamReadCtx = context.WithoutCancel(ctx)
+		if !upstreamReadDetached && GachaTrialRequestFromContext(ctx) == nil {
+			if timeoutCtx, ok := ctx.Value(groupFallbackAttemptKey{}).(context.Context); ok {
+				upstreamReadCtx, releaseDetachedRead = detachGroupFallbackUpstreamContext(ctx, timeoutCtx)
+			} else {
+				upstreamReadCtx = context.WithoutCancel(ctx)
+			}
 			upstreamReadDetached = true
 		}
 		logOpenAIWSModeInfo(
@@ -521,6 +546,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 readLoop:
 	for {
 		markClientRequestCanceled()
+		if groupFallbackAttemptTimedOut(ctx) {
+			lease.MarkBroken()
+			return nil, context.DeadlineExceeded
+		}
 		var message []byte
 		var readErr error
 		readUsedDetachedContext := upstreamReadDetached
@@ -555,6 +584,10 @@ readLoop:
 			}
 		}
 		markClientRequestCanceled()
+		if groupFallbackAttemptTimedOut(ctx) {
+			lease.MarkBroken()
+			return nil, context.DeadlineExceeded
+		}
 		if readErr == nil && !json.Valid(message) {
 			eventType, _, _ := parseOpenAIWSEventEnvelope(message)
 			if eventType == "" {

@@ -523,6 +523,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	buildUpstreamRequest := func(requestBody []byte) (*http.Request, error) {
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		defer releaseUpstreamCtx()
+		if account.IsOpenAIOAuthFirefoxUTLSEnabled() {
+			// Firefox always bridges WS to HTTP. Preserve turn cancellation
+			// while waiting for response headers too: the response-body close
+			// hook below cannot release a request that has no response yet.
+			upstreamCtx = ctx
+		}
 		var upstreamReq *http.Request
 		var buildErr error
 		if account.Platform == PlatformGrok {
@@ -573,6 +579,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	turnStart := time.Now()
+	firefoxHeaderTimeout := time.Duration(0)
+	firefoxReasoningEffort := ""
+	if account.IsOpenAIOAuthFirefoxUTLSEnabled() {
+		if effort := extractOpenAIReasoningEffortFromBody(body, actualModel, originalModel); effort != nil {
+			firefoxReasoningEffort = *effort
+		}
+		firefoxHeaderTimeout = s.openAIFirstOutputTimeout(firefoxReasoningEffort)
+		if firefoxHeaderTimeout <= 0 {
+			// WS used to bound upstream reads even before receiving an event.
+			// Keep that bound when Firefox turns the upstream into HTTP/SSE.
+			firefoxHeaderTimeout = s.openAIWSReadTimeout()
+		}
+	}
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
 	for {
@@ -580,7 +599,34 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		var headerGuard *openAIFirstOutputHeaderGuard
+		if firefoxHeaderTimeout > 0 {
+			guardedCtx, guard := newOpenAIFirstOutputHeaderGuard(upstreamReq.Context(), func() {}, turnStart.Add(firefoxHeaderTimeout))
+			headerGuard = guard
+			upstreamReq = upstreamReq.WithContext(guardedCtx)
+		}
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		if headerGuard != nil {
+			if headerGuard.stopHeaderWait() {
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				headerGuard.close()
+				return nil, s.newOpenAIFirstOutputTimeoutError(ctx, c, account,
+					opsUpstreamProxyID(account), opsUpstreamProxyName(account), turnStart,
+					originalModel, firefoxReasoningEffort, firefoxHeaderTimeout, "response_headers", nil)
+			}
+			if err != nil {
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				headerGuard.close()
+			} else {
+				// Stop only the header timer; keep the turn-bound context alive
+				// until the SSE body closes, including retries and failed status.
+				resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}
+			}
+		}
 		if err != nil {
 			if turn == 1 {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -697,6 +743,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
 			ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(body)),
 			ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(body, mappedModel, originalModel), body, mappedModel),
+			RequestedReasoningEffort:      CanonicalRequestedReasoningEffort(body, originalModel, mappedModel),
 			Stream:                        reqStream,
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,

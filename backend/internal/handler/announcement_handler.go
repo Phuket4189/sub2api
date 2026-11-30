@@ -24,6 +24,17 @@ func NewAnnouncementHandler(announcementService *service.AnnouncementService) *A
 	}
 }
 
+// Public returns only announcements explicitly published to all site visitors.
+func (h *AnnouncementHandler) Public(c *gin.Context) {
+	items, err := h.announcementService.ListPublicBanners(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, items)
+}
+
 // List handles listing announcements visible to current user
 // GET /api/v1/announcements
 func (h *AnnouncementHandler) List(c *gin.Context) {

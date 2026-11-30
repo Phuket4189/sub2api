@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"strings"
 
@@ -82,13 +84,14 @@ func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.Conte
 
 func buildContentModerationInput(c *gin.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol string, model string, body []byte) service.ContentModerationCheckInput {
 	input := service.ContentModerationCheckInput{
-		RequestID: contentModerationRequestID(c.Request.Context()),
-		UserID:    subject.UserID,
-		Endpoint:  GetInboundEndpoint(c),
-		Provider:  contentModerationProvider(apiKey),
-		Model:     clientRequestedModel(c, model),
-		Protocol:  protocol,
-		Body:      body,
+		RequestID:     contentModerationRequestID(c.Request.Context()),
+		EnforcementID: moderationEnforcementID(c),
+		UserID:        subject.UserID,
+		Endpoint:      GetInboundEndpoint(c),
+		Provider:      contentModerationProvider(apiKey),
+		Model:         clientRequestedModel(c, model),
+		Protocol:      protocol,
+		Body:          body,
 	}
 	if resolvedPlatform, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); ok {
 		input.Provider = resolvedPlatform
@@ -131,4 +134,16 @@ func contentModerationRequestID(ctx context.Context) string {
 		return strings.TrimSpace(requestID)
 	}
 	return ""
+}
+
+// Correlation headers are client-controlled and cannot deduplicate account penalties.
+func moderationEnforcementID(c *gin.Context) string {
+	const key = "moderation_server_enforcement_id"
+	id, ok := c.Get(key)
+	if !ok {
+		id = uuid.NewString()
+		c.Set(key, id)
+	}
+	turn, _ := securityAuditWSTurn(c)
+	return fmt.Sprintf("%s:%d", id, turn)
 }

@@ -13,8 +13,6 @@ type LegacyEngine interface {
 
 type PromptEngine interface {
 	EffectiveMode() Mode
-	// Enqueue borrows req read-only for this call; implementations must copy
-	// any request memory retained after returning.
 	Enqueue(ctx context.Context, req Request) error
 	Evaluate(ctx context.Context, req Request) (*PromptDecision, error)
 }
@@ -28,7 +26,20 @@ func NewCoordinator(legacy LegacyEngine, prompt PromptEngine) *Coordinator {
 	return &Coordinator{legacy: legacy, prompt: prompt}
 }
 
-func (c *Coordinator) Check(ctx context.Context, req Request) Decision {
+func (c *Coordinator) Check(ctx context.Context, req Request) (decision Decision) {
+	defer func() {
+		if c == nil {
+			return
+		}
+		if finalizer, ok := c.legacy.(interface {
+			Finalize(context.Context, Request, *Decision) error
+		}); ok {
+			if err := finalizer.Finalize(ctx, req, &decision); err != nil {
+				decision = Decision{Kind: DecisionUnavailable, HTTPStatus: http.StatusServiceUnavailable, ErrorCode: ErrorCodeUnavailable, ClientMessage: "安全审核记录暂不可用，请稍后重试"}
+			}
+		}
+	}()
+
 	if c == nil {
 		return allowDecision(nil, nil)
 	}
@@ -36,11 +47,12 @@ func (c *Coordinator) Check(ctx context.Context, req Request) Decision {
 	if c.prompt != nil {
 		mode = c.prompt.EffectiveMode()
 	}
+	req.AsynchronousPrompt = mode == ModeAsync
 	switch mode {
 	case ModeAsync:
 		// Enqueue is deliberately best-effort. The implementation owns a bounded
 		// context and copies request memory before it can outlive the Handler.
-		_ = c.prompt.Enqueue(ctx, req)
+		_ = c.prompt.Enqueue(ctx, req.Clone())
 		legacy, _ := c.checkLegacy(ctx, req)
 		return prioritize(legacy, nil)
 	case ModeBlocking:

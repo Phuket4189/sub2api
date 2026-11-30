@@ -24,13 +24,16 @@ type Group struct {
 	RateMultiplier float64
 	// 高峰时段倍率：peak_rate_enabled 为 true 且当前时刻处于 [PeakStart, PeakEnd) 时，
 	// token 计费倍率额外乘以 PeakRateMultiplier。详见 PeakMultiplierAt。
-	PeakRateEnabled    bool
-	PeakStart          string
-	PeakEnd            string
-	PeakRateMultiplier float64
-	IsExclusive        bool
-	Status             string
-	Hydrated           bool // indicates the group was loaded from a trusted repository source
+	PeakRateEnabled            bool
+	PeakStart                  string
+	PeakEnd                    string
+	PeakRateMultiplier         float64
+	IsExclusive                bool
+	SecurityPolicyEnabled      bool
+	SecurityPolicyMode         string
+	SecurityPolicyEmailEnabled bool
+	Status                     string
+	Hydrated                   bool // indicates the group was loaded from a trusted repository source
 	// DuplicateOperationID is internal persistence metadata used only to recover
 	// an already committed one-click copy. It must never be mapped to API DTOs.
 	DuplicateOperationID string
@@ -82,6 +85,9 @@ type Group struct {
 	FallbackGroupID *int64
 	// 无效请求兜底分组（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
+
+	// StreamOnly 仅允许流式请求：非流式的对话生成请求在网关入口拒绝（见 middleware.GroupStreamOnly）。
+	StreamOnly bool
 
 	// 模型路由配置
 	// key: 模型匹配模式（支持 * 通配符，如 "claude-opus-*"）
@@ -245,7 +251,7 @@ func IsGroupContextValid(group *Group) bool {
 // GetRoutingAccountIDs 根据请求模型获取路由账号 ID 列表
 // 返回匹配的优先账号 ID 列表，如果没有匹配规则则返回 nil
 func (g *Group) GetRoutingAccountIDs(requestedModel string) []int64 {
-	if !g.ModelRoutingEnabled || len(g.ModelRouting) == 0 || requestedModel == "" {
+	if !g.ModelRoutingEnabled || len(g.ModelRouting) == 0 || requestedModel == "" || requestedModel == GroupFallbackRoutingKey {
 		return nil
 	}
 
@@ -256,6 +262,9 @@ func (g *Group) GetRoutingAccountIDs(requestedModel string) []int64 {
 
 	// 2. 通配符匹配（前缀匹配）
 	for pattern, accountIDs := range g.ModelRouting {
+		if pattern == GroupFallbackRoutingKey {
+			continue
+		}
 		if matchModelPattern(pattern, requestedModel) && len(accountIDs) > 0 {
 			return accountIDs
 		}
@@ -478,4 +487,11 @@ func (g *Group) GetSearchPricePer1k() *float64 {
 		return nil
 	}
 	return g.SearchPricePer1k
+}
+
+func (g *Group) EffectiveRateMultiplier() float64 {
+	if g == nil {
+		return 1
+	}
+	return EffectiveGroupRateAt(g.ID, g.RateMultiplier, time.Now())
 }

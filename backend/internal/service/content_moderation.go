@@ -91,9 +91,9 @@ const (
 	maxContentModerationModelFilterModels        = 1000
 	maxContentModerationModelFilterRunes         = 200
 
-	contentModerationCleanupInterval = 24 * time.Hour
+	contentModerationCleanupInterval = time.Hour
 	contentModerationCleanupTimeout  = 30 * time.Minute
-	contentModerationCleanupDelay    = 5 * time.Minute
+	contentModerationCleanupDelay    = time.Second
 
 	contentModerationRuntimeCacheTTL       = time.Second
 	contentModerationRuntimeRefreshTimeout = 5 * time.Second
@@ -162,6 +162,7 @@ type ContentModerationConfig struct {
 	BlockMessage         string                       `json:"block_message"`
 	EmailOnHit           bool                         `json:"email_on_hit"`
 	AutoBanEnabled       bool                         `json:"auto_ban_enabled"`
+	BanCountMode         string                       `json:"ban_count_mode"`
 	BanThreshold         int                          `json:"ban_threshold"`
 	ViolationWindowHours int                          `json:"violation_window_hours"`
 	RetryCount           int                          `json:"retry_count"`
@@ -175,6 +176,15 @@ type ContentModerationConfig struct {
 	// 当次不判定封号，且历史 cyber 行在 CountFlaggedByUserSince 中被排除。
 	// 默认 false（计入，与历史行为一致；旧配置 JSON 无此字段时反序列化为 false）。
 	CyberPolicyExcludeFromBanCount bool `json:"cyber_policy_exclude_from_ban_count"`
+	// CyberGuard* 是本地前置 Cyber 滥用拦截，先于任何上游转发执行，避免上游判定违规并处罚账号。
+	CyberGuardEnabled       bool     `json:"cyber_guard_enabled"`
+	CyberGuardMode          string   `json:"cyber_guard_mode"`
+	CyberGuardMinScore      int      `json:"cyber_guard_min_score"`
+	CyberGuardExtraKeywords []string `json:"cyber_guard_extra_keywords"`
+	// JailbreakGuard* 拦截越狱模板（关闭过滤器声明 + 年龄脱钩等组合），属上游封号高危来源。
+	JailbreakGuardEnabled  bool   `json:"jailbreak_guard_enabled"`
+	JailbreakGuardMode     string `json:"jailbreak_guard_mode"`
+	JailbreakGuardMinScore int    `json:"jailbreak_guard_min_score"`
 }
 
 type ContentModerationConfigView struct {
@@ -202,6 +212,7 @@ type ContentModerationConfigView struct {
 	BlockMessage                   string                                  `json:"block_message"`
 	EmailOnHit                     bool                                    `json:"email_on_hit"`
 	AutoBanEnabled                 bool                                    `json:"auto_ban_enabled"`
+	BanCountMode                   string                                  `json:"ban_count_mode"`
 	BanThreshold                   int                                     `json:"ban_threshold"`
 	ViolationWindowHours           int                                     `json:"violation_window_hours"`
 	RetryCount                     int                                     `json:"retry_count"`
@@ -212,6 +223,14 @@ type ContentModerationConfigView struct {
 	KeywordBlockingMode            string                                  `json:"keyword_blocking_mode"`
 	ModelFilter                    ContentModerationModelFilter            `json:"model_filter"`
 	CyberPolicyExcludeFromBanCount bool                                    `json:"cyber_policy_exclude_from_ban_count"`
+	CyberGuardEnabled              bool                                    `json:"cyber_guard_enabled"`
+	CyberGuardMode                 string                                  `json:"cyber_guard_mode"`
+	CyberGuardMinScore             int                                     `json:"cyber_guard_min_score"`
+	CyberGuardExtraKeywords        []string                                `json:"cyber_guard_extra_keywords"`
+	// JailbreakGuard* 拦截越狱模板（关闭过滤器声明 + 年龄脱钩等组合），属上游封号高危来源。
+	JailbreakGuardEnabled  bool   `json:"jailbreak_guard_enabled"`
+	JailbreakGuardMode     string `json:"jailbreak_guard_mode"`
+	JailbreakGuardMinScore int    `json:"jailbreak_guard_min_score"`
 }
 
 type ContentModerationAPIKeyStatus struct {
@@ -299,6 +318,7 @@ type UpdateContentModerationConfigInput struct {
 	BlockMessage                   *string                       `json:"block_message"`
 	EmailOnHit                     *bool                         `json:"email_on_hit"`
 	AutoBanEnabled                 *bool                         `json:"auto_ban_enabled"`
+	BanCountMode                   *string                       `json:"ban_count_mode"`
 	BanThreshold                   *int                          `json:"ban_threshold"`
 	ViolationWindowHours           *int                          `json:"violation_window_hours"`
 	RetryCount                     *int                          `json:"retry_count"`
@@ -309,6 +329,13 @@ type UpdateContentModerationConfigInput struct {
 	KeywordBlockingMode            *string                       `json:"keyword_blocking_mode"`
 	ModelFilter                    *ContentModerationModelFilter `json:"model_filter"`
 	CyberPolicyExcludeFromBanCount *bool                         `json:"cyber_policy_exclude_from_ban_count"`
+	CyberGuardEnabled              *bool                         `json:"cyber_guard_enabled"`
+	CyberGuardMode                 *string                       `json:"cyber_guard_mode"`
+	CyberGuardMinScore             *int                          `json:"cyber_guard_min_score"`
+	CyberGuardExtraKeywords        *[]string                     `json:"cyber_guard_extra_keywords"`
+	JailbreakGuardEnabled          *bool                         `json:"jailbreak_guard_enabled"`
+	JailbreakGuardMode             *string                       `json:"jailbreak_guard_mode"`
+	JailbreakGuardMinScore         *int                          `json:"jailbreak_guard_min_score"`
 }
 
 type ContentModerationModelFilter struct {
@@ -317,8 +344,10 @@ type ContentModerationModelFilter struct {
 }
 
 type ContentModerationCheckInput struct {
+	DeferEnforcement   bool // Coordinator combines moderation and prompt guard before updating the streak.
 	riskControlLogOnly bool // Captured at admission and retained by asynchronous tasks.
 	RequestID          string
+	EnforcementID      string // Server-generated ID; never accept a caller correlation header.
 	UserID             int64
 	UserEmail          string
 	APIKeyID           int64
@@ -384,48 +413,53 @@ func (in ContentModerationInput) Hash() string {
 }
 
 type ContentModerationDecision struct {
-	Allowed         bool               `json:"allowed"`
-	Blocked         bool               `json:"blocked"`
-	Flagged         bool               `json:"flagged"`
-	Message         string             `json:"message"`
-	StatusCode      int                `json:"status_code"`
-	InputHash       string             `json:"input_hash,omitempty"`
-	HighestCategory string             `json:"highest_category"`
-	HighestScore    float64            `json:"highest_score"`
-	CategoryScores  map[string]float64 `json:"category_scores"`
-	Action          string             `json:"action"`
+	EnforcementLog  *ContentModerationLog `json:"-"`
+	Allowed         bool                  `json:"allowed"`
+	Blocked         bool                  `json:"blocked"`
+	Flagged         bool                  `json:"flagged"`
+	Message         string                `json:"message"`
+	StatusCode      int                   `json:"status_code"`
+	InputHash       string                `json:"input_hash,omitempty"`
+	HighestCategory string                `json:"highest_category"`
+	HighestScore    float64               `json:"highest_score"`
+	CategoryScores  map[string]float64    `json:"category_scores"`
+	Action          string                `json:"action"`
 }
 
 type ContentModerationLog struct {
-	EngineMeta        *ContentModerationEngineMeta `json:"engine_meta,omitempty"`
-	ID                int64                        `json:"id"`
-	RequestID         string                       `json:"request_id"`
-	UserID            *int64                       `json:"user_id,omitempty"`
-	UserEmail         string                       `json:"user_email"`
-	APIKeyID          *int64                       `json:"api_key_id,omitempty"`
-	APIKeyName        string                       `json:"api_key_name"`
-	GroupID           *int64                       `json:"group_id,omitempty"`
-	GroupName         string                       `json:"group_name"`
-	Endpoint          string                       `json:"endpoint"`
-	Provider          string                       `json:"provider"`
-	Model             string                       `json:"model"`
-	Mode              string                       `json:"mode"`
-	Action            string                       `json:"action"`
-	Flagged           bool                         `json:"flagged"`
-	HighestCategory   string                       `json:"highest_category"`
-	HighestScore      float64                      `json:"highest_score"`
-	MatchedKeyword    string                       `json:"matched_keyword"`
-	CategoryScores    map[string]float64           `json:"category_scores"`
-	ThresholdSnapshot map[string]float64           `json:"threshold_snapshot"`
-	InputExcerpt      string                       `json:"input_excerpt"`
-	UpstreamLatencyMS *int                         `json:"upstream_latency_ms,omitempty"`
-	Error             string                       `json:"error"`
-	ViolationCount    int                          `json:"violation_count"`
-	AutoBanned        bool                         `json:"auto_banned"`
-	EmailSent         bool                         `json:"email_sent"`
-	UserStatus        string                       `json:"user_status"`
-	QueueDelayMS      *int                         `json:"queue_delay_ms,omitempty"`
-	CreatedAt         time.Time                    `json:"created_at"`
+	EnforcementID     string             `json:"-"`
+	ID                int64              `json:"id"`
+	RequestID         string             `json:"request_id"`
+	UserID            *int64             `json:"user_id,omitempty"`
+	UserEmail         string             `json:"user_email"`
+	APIKeyID          *int64             `json:"api_key_id,omitempty"`
+	APIKeyName        string             `json:"api_key_name"`
+	GroupID           *int64             `json:"group_id,omitempty"`
+	GroupName         string             `json:"group_name"`
+	Endpoint          string             `json:"endpoint"`
+	Provider          string             `json:"provider"`
+	Model             string             `json:"model"`
+	Mode              string             `json:"mode"`
+	Action            string             `json:"action"`
+	Flagged           bool               `json:"flagged"`
+	HighestCategory   string             `json:"highest_category"`
+	HighestScore      float64            `json:"highest_score"`
+	MatchedKeyword    string             `json:"matched_keyword"`
+	CategoryScores    map[string]float64 `json:"category_scores"`
+	ThresholdSnapshot map[string]float64 `json:"threshold_snapshot"`
+	InputExcerpt      string             `json:"input_excerpt"`
+	UpstreamLatencyMS *int               `json:"upstream_latency_ms,omitempty"`
+	Error             string             `json:"error"`
+	ViolationCount    int                `json:"violation_count"`
+	AutoBanned        bool               `json:"auto_banned"`
+	EmailSent         bool               `json:"email_sent"`
+	UserStatus        string             `json:"user_status"`
+	QueueDelayMS      *int               `json:"queue_delay_ms,omitempty"`
+	CreatedAt         time.Time          `json:"created_at"`
+	// Overturned 模型复核推翻了本地命中（当前仅分组安全策略使用）：
+	// 会话封禁已解除，该行不代表真实违规。
+	Overturned bool                         `json:"overturned"`
+	EngineMeta *ContentModerationEngineMeta `json:"engine_meta,omitempty"`
 }
 
 type ContentModerationLogFilter struct {
@@ -500,6 +534,8 @@ type ContentModerationRepository interface {
 	CleanupExpiredLogs(ctx context.Context, hitBefore time.Time, nonHitBefore time.Time) (*ContentModerationCleanupResult, error)
 	// UpdateLogEmailSent 回写邮件发送结果（F7：CreateLog 先行后补 EmailSent）。
 	UpdateLogEmailSent(ctx context.Context, id int64, sent bool) error
+	// UpdateLogOverturned 标记模型复核推翻（分组安全策略专用）。
+	UpdateLogOverturned(ctx context.Context, id int64) error
 }
 
 type ContentModerationHashCache interface {
@@ -521,10 +557,7 @@ type ContentModerationService struct {
 	emailService             *EmailService
 	httpClient               *http.Client
 	moderationProxyCache     atomic.Pointer[moderationProxyURLCacheEntry]
-	asyncQueueMu             sync.RWMutex
 	asyncQueue               chan contentModerationTask
-	asyncWake                chan struct{}
-	asyncQueueLazy           bool
 	workerCount              int
 	apiKeyCursor             atomic.Uint64
 	asyncActive              atomic.Int64
@@ -608,8 +641,7 @@ func NewContentModerationService(
 		emailService:         emailService,
 		httpClient:           servertiming.InstrumentClient(nil),
 		workerCount:          maxContentModerationWorkerCount,
-		asyncQueueLazy:       true,
-		asyncWake:            make(chan struct{}),
+		asyncQueue:           make(chan contentModerationTask, maxContentModerationQueueSize),
 		keyHealth:            make(map[string]*contentModerationKeyHealth),
 	}
 	if settingRepo != nil && repo != nil {
@@ -617,6 +649,7 @@ func NewContentModerationService(
 			go svc.worker(i)
 		}
 		go svc.cleanupWorker()
+		go svc.consecutiveEmailWorker()
 	}
 	return svc
 }
@@ -667,6 +700,12 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	if input.AutoBanEnabled != nil {
 		cfg.AutoBanEnabled = *input.AutoBanEnabled
 	}
+	if input.BanCountMode != nil {
+		if *input.BanCountMode != "window" && *input.BanCountMode != "consecutive" {
+			return nil, infraerrors.BadRequest("INVALID_BAN_COUNT_MODE", "Unknown violation counting mode")
+		}
+		cfg.BanCountMode = *input.BanCountMode
+	}
 	if input.BanThreshold != nil {
 		cfg.BanThreshold = *input.BanThreshold
 	}
@@ -703,6 +742,27 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	if input.CyberPolicyExcludeFromBanCount != nil {
 		cfg.CyberPolicyExcludeFromBanCount = *input.CyberPolicyExcludeFromBanCount
 	}
+	if input.CyberGuardEnabled != nil {
+		cfg.CyberGuardEnabled = *input.CyberGuardEnabled
+	}
+	if input.CyberGuardMode != nil {
+		cfg.CyberGuardMode = strings.ToLower(strings.TrimSpace(*input.CyberGuardMode))
+	}
+	if input.CyberGuardMinScore != nil {
+		cfg.CyberGuardMinScore = *input.CyberGuardMinScore
+	}
+	if input.CyberGuardExtraKeywords != nil {
+		cfg.CyberGuardExtraKeywords = append([]string(nil), (*input.CyberGuardExtraKeywords)...)
+	}
+	if input.JailbreakGuardEnabled != nil {
+		cfg.JailbreakGuardEnabled = *input.JailbreakGuardEnabled
+	}
+	if input.JailbreakGuardMode != nil {
+		cfg.JailbreakGuardMode = strings.ToLower(strings.TrimSpace(*input.JailbreakGuardMode))
+	}
+	if input.JailbreakGuardMinScore != nil {
+		cfg.JailbreakGuardMinScore = *input.JailbreakGuardMinScore
+	}
 	// Legacy flat updates target the selected engine; explicit profiles preserve both drafts.
 	if err := s.updateEngineProfile(ctx, cfg, cfg.Engine, UpdateContentModerationEngineInput{
 		BaseURL: input.BaseURL, Model: input.Model, ProxyID: input.ProxyID, APIKey: input.APIKey,
@@ -720,6 +780,10 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 		return nil, err
 	}
 	cfg.normalize()
+	if cfg.BanCountMode == "consecutive" && cfg.Enabled && (cfg.Mode != ContentModerationModePreBlock || cfg.SampleRate != 100) {
+		return nil, infraerrors.BadRequest("INVALID_CONSECUTIVE_POLICY", "连续违规计数需要同步拦截模式及100%审核")
+	}
+
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("marshal content moderation config: %w", err)
@@ -932,8 +996,18 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"configured_models", cfg.ModelFilter.Models)
 		return allow, nil
 	}
+	if cfg.Mode == ContentModerationModePreBlock && cfg.CyberGuardEnabled {
+		if decision, matched := s.cyberGuardCheck(ctx, input, cfg); matched {
+			return decision, nil
+		}
+	}
+	if cfg.Mode == ContentModerationModePreBlock && cfg.JailbreakGuardEnabled {
+		if decision, matched := s.jailbreakGuardCheck(ctx, input, cfg); matched {
+			return decision, nil
+		}
+	}
 	if cfg.Mode == ContentModerationModePreBlock {
-		if cfg.KeywordBlockingMode != ContentModerationKeywordModeAPIOnly && len(cfg.BlockedKeywords) > 0 {
+		if cfg.BanCountMode != "consecutive" && cfg.KeywordBlockingMode != ContentModerationKeywordModeAPIOnly && len(cfg.BlockedKeywords) > 0 {
 			keywordText := extractContentModerationKeywordText(input.Protocol, input.Body)
 			if keyword, hit := runtimeSnapshot.matchBlockedKeyword(keywordText); hit {
 				metricAction := ContentModerationActionKeywordBlock
@@ -966,7 +1040,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 				}, nil
 			}
 		}
-		if cfg.KeywordBlockingMode == ContentModerationKeywordModeKeywordOnly {
+		if cfg.BanCountMode != "consecutive" && cfg.KeywordBlockingMode == ContentModerationKeywordModeKeywordOnly {
 			s.recordPreBlockSyncMetric(0, ContentModerationActionAllow)
 			slog.Info("content_moderation.skip_api_keyword_only",
 				"user_id", input.UserID,
@@ -978,6 +1052,9 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 		}
 	}
 	content := ExtractContentModerationInput(input.Protocol, input.Body)
+	if cfg.BanCountMode == "consecutive" {
+		content = extractContentModerationInput(input.Protocol, input.Body, false)
+	}
 	if content.IsEmpty() {
 		slog.Info("content_moderation.skip_empty_input",
 			"user_id", input.UserID,
@@ -988,7 +1065,9 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"body_bytes", len(input.Body))
 		return allow, nil
 	}
-	content.Normalize()
+	if cfg.BanCountMode != "consecutive" {
+		content.Normalize()
+	}
 	slog.Info("content_moderation.input_extracted",
 		"user_id", input.UserID,
 		"api_key_id", input.APIKeyID,
@@ -998,7 +1077,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 		"text_runes", len([]rune(content.Text)),
 		"image_count", len(content.Images))
 	hashText := content.Hash()
-	if cfg.PreHashCheckEnabled && s.hashCache != nil {
+	if cfg.BanCountMode != "consecutive" && cfg.PreHashCheckEnabled && s.hashCache != nil {
 		matched, err := s.hashCache.HasFlaggedInputHash(ctx, hashText)
 		if err != nil {
 			slog.Warn("content_moderation.hash_check_failed", "user_id", input.UserID, "endpoint", input.Endpoint, "error", err)
@@ -1059,6 +1138,9 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol)
+		if cfg.BanCountMode == "consecutive" && !input.riskControlLogOnly {
+			return consecutiveUnavailableDecision(), nil
+		}
 		return allow, nil
 	}
 	if cfg.Mode == ContentModerationModeObserve {
@@ -1068,7 +1150,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol,
-			"queue_len", len(s.asyncQueueOf()))
+			"queue_len", len(s.asyncQueue))
 		s.enqueueAsync(input, cfg, content, hashText)
 		return allow, nil
 	}
@@ -1084,7 +1166,13 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		defer s.preBlockActive.Add(-1)
 	}
 	start := time.Now()
-	result, err := s.callModeration(ctx, cfg, content.ModerationInput(), trackPreBlock)
+	var result *moderationAPIResult
+	var err error
+	if cfg.BanCountMode == "consecutive" {
+		result, err = s.callConsecutiveModeration(ctx, cfg, content, trackPreBlock)
+	} else {
+		result, err = s.callModeration(ctx, cfg, content.ModerationInput(), trackPreBlock)
+	}
 	latency := int(time.Since(start).Milliseconds())
 	if err != nil {
 		if trackPreBlock {
@@ -1109,6 +1197,9 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 			log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, content.ExcerptText(), &latency, queueDelay, err.Error())
 			log.EngineMeta = moderationAttemptMeta(cfg, content)
 			_ = s.repo.CreateLog(ctx, log)
+		}
+		if cfg.BanCountMode == "consecutive" && !input.riskControlLogOnly {
+			return consecutiveUnavailableDecision()
 		}
 		return allow
 	}
@@ -1139,10 +1230,18 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		"highest_score", highestScore,
 		"latency_ms", latency,
 		"queue_delay_ms", queueDelay)
-	if flagged || cfg.RecordNonHits {
+	if flagged || cfg.RecordNonHits || cfg.BanCountMode == "consecutive" {
 		log := s.buildLog(input, cfg, action, flagged, highestCategory, highestScore, result.CategoryScores, content.ExcerptText(), &latency, queueDelay, "")
 		log.EngineMeta = result.EngineMeta
-		if queueDelay == nil && cfg.Mode == ContentModerationModePreBlock {
+		if cfg.BanCountMode == "consecutive" && !input.riskControlLogOnly {
+			allow.EnforcementLog = log
+			if !input.DeferEnforcement {
+				if err := s.persistConsecutiveDecision(ctx, cfg, log); err != nil {
+					slog.Error("content_moderation.enforcement_failed", "error", err)
+					return &ContentModerationDecision{Blocked: true, StatusCode: 503, Message: "安全审核暂不可用，请稍后重试", Action: ContentModerationActionError}
+				}
+			}
+		} else if queueDelay == nil && cfg.Mode == ContentModerationModePreBlock {
 			s.enqueueRecord(input, cfg, log, hashText, flagged, flagged)
 		} else {
 			s.persistContentModerationLog(ctx, cfg, log, hashText, flagged, flagged)
@@ -1150,6 +1249,7 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 	}
 	if blocked {
 		return &ContentModerationDecision{
+			EnforcementLog:  allow.EnforcementLog,
 			Allowed:         false,
 			Blocked:         true,
 			Flagged:         true,
@@ -1162,6 +1262,7 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		}
 	}
 	return &ContentModerationDecision{
+		EnforcementLog:  allow.EnforcementLog,
 		Allowed:         true,
 		Flagged:         flagged,
 		Message:         "",
@@ -1191,133 +1292,17 @@ func (s *ContentModerationService) recordPreBlockSyncMetric(latencyMS int, actio
 	}
 }
 
-// contentModerationInitialQueueCapacity is the starting depth of the worker
-// queue. The queue grows on demand up to the configured QueueSize, so a service
-// that never sees a burst does not reserve the whole configured depth.
-const contentModerationInitialQueueCapacity = 64
-
-// asyncQueueOf returns the current worker queue without allocating it. Callers
-// that only inspect len/cap (status, logging) use this so reading the queue
-// never forces the backing array into existence.
-func (s *ContentModerationService) asyncQueueOf() chan contentModerationTask {
-	if s == nil {
-		return nil
-	}
-	s.asyncQueueMu.RLock()
-	queue := s.asyncQueue
-	s.asyncQueueMu.RUnlock()
-	return queue
-}
-
-// queueDropThreshold reports how many pending tasks the configuration allows.
-// This is the threshold the enqueue paths have always compared len() against.
-func queueDropThreshold(cfg *ContentModerationConfig) int {
-	threshold := defaultContentModerationQueueSize
-	if cfg != nil && cfg.QueueSize > 0 {
-		threshold = cfg.QueueSize
-	}
-	if threshold > maxContentModerationQueueSize {
-		threshold = maxContentModerationQueueSize
-	}
-	if threshold < 1 {
-		threshold = 1
-	}
-	return threshold
-}
-
-// wakeWorkersLocked broadcasts to every waiting worker that the queue object
-// changed (grown or replaced). Closing the channel wakes all current waiters;
-// a fresh channel is installed for the next round. Callers must hold
-// asyncQueueMu for writing.
-func (s *ContentModerationService) wakeWorkersLocked() {
-	if s.asyncWake == nil {
-		s.asyncWake = make(chan struct{})
-		return
-	}
-	close(s.asyncWake)
-	s.asyncWake = make(chan struct{})
-}
-
-// growAsyncQueueLocked doubles the channel capacity, capped at the configured
-// drop threshold, and moves the pending tasks across. Callers must hold
-// asyncQueueMu for writing.
-func (s *ContentModerationService) growAsyncQueueLocked(threshold int) {
-	current := s.asyncQueue
-	next := cap(current) * 2
-	if next < contentModerationInitialQueueCapacity {
-		next = contentModerationInitialQueueCapacity
-	}
-	if next > threshold {
-		next = threshold
-	}
-	if next <= cap(current) {
-		return
-	}
-	grown := make(chan contentModerationTask, next)
-	for {
-		select {
-		case task := <-current:
-			grown <- task
-		default:
-			s.asyncQueue = grown
-			s.wakeWorkersLocked()
-			return
-		}
-	}
-}
-
-// queueDisabled reports whether this service can never accept asynchronous
-// work. A zero-value ContentModerationService has no queue and no lazy flag, so
-// enqueues are ignored exactly as they were before the queue became lazy: no
-// warning, no drop counter.
-func (s *ContentModerationService) queueDisabled() bool {
-	if s == nil {
-		return true
-	}
-	s.asyncQueueMu.RLock()
-	defer s.asyncQueueMu.RUnlock()
-	return s.asyncQueue == nil && !s.asyncQueueLazy
-}
-
-// enqueueTask appends one task when the queue is below the configured threshold.
-// A zero-value ContentModerationService keeps the historical behaviour of
-// silently ignoring enqueues (its channel was never initialised); services built
-// by NewContentModerationService allocate their channel on first use and grow it
-// on demand.
-func (s *ContentModerationService) enqueueTask(cfg *ContentModerationConfig, task contentModerationTask) (bool, int) {
-	if s == nil {
-		return false, 0
-	}
-	threshold := queueDropThreshold(cfg)
-	s.asyncQueueMu.Lock()
-	defer s.asyncQueueMu.Unlock()
-	if s.asyncQueue == nil {
-		if !s.asyncQueueLazy {
-			return false, threshold
-		}
-		initial := contentModerationInitialQueueCapacity
-		if initial > threshold {
-			initial = threshold
-		}
-		s.asyncQueue = make(chan contentModerationTask, initial)
-		s.wakeWorkersLocked()
-	}
-	if len(s.asyncQueue) >= threshold {
-		return false, threshold
-	}
-	if len(s.asyncQueue) >= cap(s.asyncQueue) {
-		s.growAsyncQueueLocked(threshold)
-	}
-	select {
-	case s.asyncQueue <- task:
-		return true, threshold
-	default:
-		return false, threshold
-	}
-}
-
 func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInput, cfg *ContentModerationConfig, content ContentModerationInput, hashText string) {
-	if s.queueDisabled() {
+	if s == nil || s.asyncQueue == nil {
+		return
+	}
+	queueSize := defaultContentModerationQueueSize
+	if cfg != nil && cfg.QueueSize > 0 {
+		queueSize = cfg.QueueSize
+	}
+	if len(s.asyncQueue) >= queueSize {
+		slog.Warn("content_moderation.async_queue_full", "user_id", input.UserID, "endpoint", input.Endpoint, "queue_size", queueSize)
+		s.asyncDropped.Add(1)
 		return
 	}
 	task := contentModerationTask{
@@ -1326,20 +1311,33 @@ func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInpu
 		inputHash:  hashText,
 		enqueuedAt: time.Now(),
 	}
-	accepted, queueSize := s.enqueueTask(cfg, task)
-	if accepted {
+	select {
+	case s.asyncQueue <- task:
 		s.asyncEnqueued.Add(1)
-		return
+	default:
+		slog.Warn("content_moderation.async_queue_full", "user_id", input.UserID, "endpoint", input.Endpoint)
+		s.asyncDropped.Add(1)
 	}
-	slog.Warn("content_moderation.async_queue_full", "user_id", input.UserID, "endpoint", input.Endpoint, "queue_size", queueSize)
-	s.asyncDropped.Add(1)
 }
 
 func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInput, cfg *ContentModerationConfig, log *ContentModerationLog, inputHash string, recordHash bool, applySideEffects bool) {
-	if log == nil || s.queueDisabled() {
+	if s == nil || s.asyncQueue == nil || log == nil {
 		return
 	}
-	accepted, queueSize := s.enqueueTask(cfg, contentModerationTask{
+	queueSize := defaultContentModerationQueueSize
+	if cfg != nil && cfg.QueueSize > 0 {
+		queueSize = cfg.QueueSize
+	}
+	if len(s.asyncQueue) >= queueSize {
+		slog.Warn("content_moderation.record_queue_full",
+			"user_id", input.UserID,
+			"endpoint", input.Endpoint,
+			"action", log.Action,
+			"queue_size", queueSize)
+		s.asyncDropped.Add(1)
+		return
+	}
+	task := contentModerationTask{
 		input:            input,
 		inputHash:        inputHash,
 		log:              log,
@@ -1347,17 +1345,17 @@ func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInp
 		recordHash:       recordHash,
 		applySideEffects: applySideEffects,
 		enqueuedAt:       time.Now(),
-	})
-	if accepted {
-		s.asyncEnqueued.Add(1)
-		return
 	}
-	slog.Warn("content_moderation.record_queue_full",
-		"user_id", input.UserID,
-		"endpoint", input.Endpoint,
-		"action", log.Action,
-		"queue_size", queueSize)
-	s.asyncDropped.Add(1)
+	select {
+	case s.asyncQueue <- task:
+		s.asyncEnqueued.Add(1)
+	default:
+		slog.Warn("content_moderation.record_queue_full",
+			"user_id", input.UserID,
+			"endpoint", input.Endpoint,
+			"action", log.Action)
+		s.asyncDropped.Add(1)
+	}
 }
 
 func (s *ContentModerationService) worker(id int) {
@@ -1415,48 +1413,21 @@ func (s *ContentModerationService) worker(id int) {
 
 func (s *ContentModerationService) dequeueAsyncTask(ctx context.Context, idleWait time.Duration) (contentModerationTask, bool) {
 	var zero contentModerationTask
-	if s == nil {
+	if s == nil || s.asyncQueue == nil {
 		return zero, false
 	}
 	if idleWait <= 0 {
 		idleWait = time.Second
 	}
-	for {
-		timer := time.NewTimer(idleWait)
-		s.asyncQueueMu.RLock()
-		queue := s.asyncQueue
-		wake := s.asyncWake
-		s.asyncQueueMu.RUnlock()
-
-		if queue == nil {
-			// Nothing was enqueued yet. Wait for the first enqueue instead of
-			// spinning; the timer keeps shutdown paths bounded.
-			select {
-			case <-wake:
-				timer.Stop()
-				continue
-			case <-ctx.Done():
-				timer.Stop()
-				return zero, false
-			case <-timer.C:
-				return zero, false
-			}
-		}
-
-		select {
-		case task, ok := <-queue:
-			timer.Stop()
-			return task, ok
-		case <-wake:
-			// The queue object was created, grown or replaced; re-read it.
-			timer.Stop()
-			continue
-		case <-ctx.Done():
-			timer.Stop()
-			return zero, false
-		case <-timer.C:
-			return zero, false
-		}
+	timer := time.NewTimer(idleWait)
+	defer timer.Stop()
+	select {
+	case task, ok := <-s.asyncQueue:
+		return task, ok
+	case <-ctx.Done():
+		return zero, false
+	case <-timer.C:
+		return zero, false
 	}
 }
 
@@ -1561,8 +1532,8 @@ func (s *ContentModerationService) GetStatus(ctx context.Context) (*ContentModer
 		preBlockAvgLatency = s.preBlockLatencyTotalMS.Load() / preBlockChecked
 	}
 	queueLength := 0
-	if queue := s.asyncQueueOf(); queue != nil {
-		queueLength = len(queue)
+	if s.asyncQueue != nil {
+		queueLength = len(s.asyncQueue)
 	}
 	queueUsage := 0.0
 	if cfg.QueueSize > 0 {
@@ -2054,6 +2025,7 @@ func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, c
 	}
 	return &ContentModerationLog{
 		RequestID:         input.RequestID,
+		EnforcementID:     input.EnforcementID,
 		UserID:            userID,
 		UserEmail:         input.UserEmail,
 		APIKeyID:          apiKeyID,
@@ -2301,6 +2273,13 @@ func defaultContentModerationConfig() *ContentModerationConfig {
 			Models: []string{},
 		},
 		CyberPolicyExcludeFromBanCount: false,
+		CyberGuardEnabled:              false,
+		CyberGuardMode:                 ContentModerationCyberGuardModeBlock,
+		CyberGuardMinScore:             CyberGuardDefaultMinScore,
+		CyberGuardExtraKeywords:        []string{},
+		JailbreakGuardEnabled:          false,
+		JailbreakGuardMode:             ContentModerationJailbreakGuardModeObserve,
+		JailbreakGuardMinScore:         JailbreakGuardDefaultMinScore,
 	}
 }
 
@@ -2316,6 +2295,7 @@ func cloneContentModerationConfig(cfg *ContentModerationConfig) *ContentModerati
 	clone.APIKeys = append([]string(nil), cfg.APIKeys...)
 	clone.GroupIDs = append([]int64(nil), cfg.GroupIDs...)
 	clone.BlockedKeywords = append([]string(nil), cfg.BlockedKeywords...)
+	clone.CyberGuardExtraKeywords = append([]string(nil), cfg.CyberGuardExtraKeywords...)
 	clone.Thresholds = cloneFloatMap(cfg.Thresholds)
 	clone.ModelFilter = ContentModerationModelFilter{
 		Type:   cfg.ModelFilter.Type,
@@ -2334,6 +2314,26 @@ func (cfg *ContentModerationConfig) normalize() {
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = ContentModerationModePreBlock
+	}
+	if cfg.CyberGuardMode == "" {
+		cfg.CyberGuardMode = ContentModerationCyberGuardModeBlock
+	}
+	cfg.CyberGuardMode = strings.ToLower(strings.TrimSpace(cfg.CyberGuardMode))
+	if cfg.CyberGuardMode != ContentModerationCyberGuardModeBlock && cfg.CyberGuardMode != ContentModerationCyberGuardModeObserve {
+		cfg.CyberGuardMode = ContentModerationCyberGuardModeBlock
+	}
+	if cfg.CyberGuardMinScore <= 0 || cfg.CyberGuardMinScore > CyberGuardMaxScore {
+		cfg.CyberGuardMinScore = CyberGuardDefaultMinScore
+	}
+	if cfg.JailbreakGuardMode == "" {
+		cfg.JailbreakGuardMode = ContentModerationJailbreakGuardModeObserve
+	}
+	cfg.JailbreakGuardMode = strings.ToLower(strings.TrimSpace(cfg.JailbreakGuardMode))
+	if cfg.JailbreakGuardMode != ContentModerationJailbreakGuardModeBlock && cfg.JailbreakGuardMode != ContentModerationJailbreakGuardModeObserve {
+		cfg.JailbreakGuardMode = ContentModerationJailbreakGuardModeObserve
+	}
+	if cfg.JailbreakGuardMinScore <= 0 || cfg.JailbreakGuardMinScore > JailbreakGuardMaxScore {
+		cfg.JailbreakGuardMinScore = JailbreakGuardDefaultMinScore
 	}
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = defaultContentModerationBaseURL
@@ -2376,6 +2376,9 @@ func (cfg *ContentModerationConfig) normalize() {
 	cfg.BlockMessage = strings.TrimSpace(cfg.BlockMessage)
 	if cfg.BlockStatus <= 0 {
 		cfg.BlockStatus = defaultContentModerationBlockHTTPStatus
+	}
+	if cfg.BanCountMode != "consecutive" {
+		cfg.BanCountMode = "window"
 	}
 	if cfg.BanThreshold <= 0 {
 		cfg.BanThreshold = defaultContentModerationBanThreshold
@@ -2628,6 +2631,7 @@ func (s *ContentModerationService) configView(cfg *ContentModerationConfig) *Con
 		BlockMessage:                   cfg.BlockMessage,
 		EmailOnHit:                     cfg.EmailOnHit,
 		AutoBanEnabled:                 cfg.AutoBanEnabled,
+		BanCountMode:                   cfg.BanCountMode,
 		BanThreshold:                   cfg.BanThreshold,
 		ViolationWindowHours:           cfg.ViolationWindowHours,
 		RetryCount:                     cfg.RetryCount,
@@ -2638,6 +2642,13 @@ func (s *ContentModerationService) configView(cfg *ContentModerationConfig) *Con
 		KeywordBlockingMode:            cfg.KeywordBlockingMode,
 		ModelFilter:                    cloneContentModerationModelFilter(cfg.ModelFilter),
 		CyberPolicyExcludeFromBanCount: cfg.CyberPolicyExcludeFromBanCount,
+		CyberGuardEnabled:              cfg.CyberGuardEnabled,
+		CyberGuardMode:                 cfg.CyberGuardMode,
+		CyberGuardMinScore:             cfg.CyberGuardMinScore,
+		CyberGuardExtraKeywords:        append([]string(nil), cfg.CyberGuardExtraKeywords...),
+		JailbreakGuardEnabled:          cfg.JailbreakGuardEnabled,
+		JailbreakGuardMode:             cfg.JailbreakGuardMode,
+		JailbreakGuardMinScore:         cfg.JailbreakGuardMinScore,
 	}
 }
 
@@ -3171,7 +3182,8 @@ func maskSecretTail(secret string) string {
 
 // CyberPolicyRecordInput 是一次 cyber_policy 硬阻断的风控记录入参。
 type CyberPolicyRecordInput struct {
-	LogOnly         bool // Trusted platform user: retain evidence without penalties or notifications.
+	Evidence        *CyberEvidence // Already bounded/redacted; never a raw body.
+	LogOnly         bool           // Trusted platform user: retain evidence without penalties or notifications.
 	RequestID       string
 	UserID          int64
 	UserEmail       string
@@ -3216,15 +3228,13 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 	if in.APIKeyID > 0 {
 		apiKeyID = &in.APIKeyID
 	}
-	errBody := strings.TrimSpace(in.UpstreamMessage)
-	if b := strings.TrimSpace(in.UpstreamBody); b != "" {
-		// 原始 body 不在此预脱敏；写入 log.Error 前由 redactContentModerationSecrets 统一脱敏。
-		errBody = strings.TrimSpace(errBody + "\n" + b)
-	}
-	if in.UpstreamInTok > 0 || in.UpstreamOutTok > 0 {
-		errBody = fmt.Sprintf("%s\nupstream_usage=in:%d,out:%d", errBody, in.UpstreamInTok, in.UpstreamOutTok)
-	}
+	// Upstream text can echo prompts or short credentials. Keep only trusted
+	// diagnostic metadata here; bounded request evidence has its own expiry.
+	errBody := fmt.Sprintf("code=cyber_policy; upstream_status=%d", in.UpstreamStatus)
+	evidence := prepareCyberEvidence(in.Evidence, cfg.HitRetentionDays, time.Now())
 	log := &ContentModerationLog{
+		InputExcerpt:    cyberEvidenceExcerpt(evidence),
+		EngineMeta:      &ContentModerationEngineMeta{Engine: "upstream_cyber", CyberEvidence: evidence},
 		RequestID:       in.RequestID,
 		UserID:          userID,
 		UserEmail:       in.UserEmail,
@@ -3240,7 +3250,7 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 		Flagged:         true,
 		HighestCategory: "cyber_policy",
 		HighestScore:    1.0,
-		Error:           trimRunes(redactContentModerationSecrets(errBody), maxModerationExcerptRunes*4),
+		Error:           errBody,
 		CreatedAt:       time.Now(),
 	}
 	// 开关开时 cyber_policy 不参与封号计数：当次不判定（此处跳过），
@@ -3249,7 +3259,7 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 	if in.LogOnly {
 		log.Mode = ContentModerationModeCyberLogOnly
 	}
-	if !in.LogOnly && !cfg.CyberPolicyExcludeFromBanCount {
+	if !in.LogOnly && cfg.BanCountMode != "consecutive" && !cfg.CyberPolicyExcludeFromBanCount {
 		autoBanned = s.applyFlaggedAccountSideEffects(ctx, cfg, log)
 	}
 	log.EmailSent = false
@@ -3259,7 +3269,7 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 		slog.Warn("content_moderation.cyber_create_log_failed", "user_id", in.UserID, "error", err)
 	}
 	emailSent := false
-	if !in.LogOnly && s.emailService != nil && strings.TrimSpace(log.UserEmail) != "" {
+	if !in.LogOnly && cfg.EmailOnHit && s.emailService != nil && strings.TrimSpace(log.UserEmail) != "" {
 		if err := s.sendCyberPolicyEmail(ctx, log); err != nil {
 			slog.Warn("content_moderation.cyber_email_failed", "user_id", in.UserID, "error", err)
 		} else {
@@ -3308,4 +3318,117 @@ func (s *ContentModerationService) sendCyberPolicyEmail(ctx context.Context, log
 	}
 	subject := fmt.Sprintf("[%s] 网络安全策略拦截 / Cyber Policy Notice", sanitizeEmailHeader(siteName))
 	return s.emailService.SendEmail(ctx, log.UserEmail, subject, buildCyberPolicyNoticeEmailBody(siteName, log))
+}
+
+// jailbreakGuardCheck runs the local jailbreak-template guard before any
+// upstream call. Observe mode records evidence but lets the request continue.
+func (s *ContentModerationService) jailbreakGuardCheck(ctx context.Context, input ContentModerationCheckInput, cfg *ContentModerationConfig) (*ContentModerationDecision, bool) {
+	if s == nil || cfg == nil {
+		return nil, false
+	}
+	guardText := extractContentModerationKeywordText(input.Protocol, input.Body)
+	result := ScanJailbreakTemplateText(guardText, cfg.JailbreakGuardMinScore)
+	if !result.Matched {
+		return nil, false
+	}
+	slog.Info("content_moderation.jailbreak_guard_match",
+		"user_id", input.UserID,
+		"api_key_id", input.APIKeyID,
+		"group_id", contentModerationLogGroupID(input.GroupID),
+		"endpoint", input.Endpoint,
+		"model", input.Model,
+		"score", result.Score,
+		"min_score", cfg.JailbreakGuardMinScore,
+		"signals", result.Signals,
+		"guard_mode", cfg.JailbreakGuardMode)
+	score := float64(result.Score) / JailbreakGuardMaxScore
+	scores := map[string]float64{ContentModerationJailbreakCategory: score}
+	log := s.buildLog(input, cfg, ContentModerationActionJailbreakBlock, true, ContentModerationJailbreakCategory, score, scores, guardText, nil, nil,
+		fmt.Sprintf("local_jailbreak_guard score=%d min=%d signals=%s", result.Score, cfg.JailbreakGuardMinScore, strings.Join(result.Signals, ",")))
+	evidence := prepareCyberEvidence(BuildCyberEvidence(input.Body), cfg.HitRetentionDays, time.Now())
+	if evidence != nil {
+		log.InputExcerpt = cyberEvidenceExcerpt(evidence)
+	}
+	log.EngineMeta = &ContentModerationEngineMeta{
+		Engine:        "jailbreak_guard_local",
+		RulesVersion:  JailbreakGuardRulesVersion,
+		CyberEvidence: evidence,
+	}
+	log.MatchedKeyword = trimRunes(strings.Join(result.Signals, ","), 255)
+	blocking := cfg.JailbreakGuardMode == ContentModerationJailbreakGuardModeBlock
+	s.persistContentModerationLog(ctx, cfg, log, (ContentModerationInput{Text: guardText}).Hash(), true, blocking)
+	if !blocking {
+		s.recordPreBlockSyncMetric(0, ContentModerationActionAllow)
+		return nil, false
+	}
+	s.recordPreBlockSyncMetric(0, ContentModerationActionJailbreakBlock)
+	return &ContentModerationDecision{
+		Allowed:         false,
+		Blocked:         true,
+		Flagged:         true,
+		Message:         cfg.BlockMessage,
+		StatusCode:      cfg.BlockStatus,
+		HighestCategory: ContentModerationJailbreakCategory,
+		HighestScore:    score,
+		CategoryScores:  scores,
+		Action:          ContentModerationActionJailbreakBlock,
+	}, true
+}
+
+// cyberGuardCheck runs the local cyber-abuse guard before any upstream call.
+func (s *ContentModerationService) cyberGuardCheck(ctx context.Context, input ContentModerationCheckInput, cfg *ContentModerationConfig) (*ContentModerationDecision, bool) {
+	if s == nil || cfg == nil {
+		return nil, false
+	}
+	guardText := extractContentModerationKeywordText(input.Protocol, input.Body)
+	guardResult := ScanCyberGuardText(guardText, cfg.CyberGuardMinScore, cfg.CyberGuardExtraKeywords)
+	if guardResult.Matched {
+		slog.Info("content_moderation.cyber_guard_match",
+			"user_id", input.UserID,
+			"api_key_id", input.APIKeyID,
+			"group_id", contentModerationLogGroupID(input.GroupID),
+			"endpoint", input.Endpoint,
+			"protocol", input.Protocol,
+			"model", input.Model,
+			"score", guardResult.Score,
+			"min_score", cfg.CyberGuardMinScore,
+			"signals", guardResult.Signals,
+			"mitigating", guardResult.Mitigating,
+			"guard_mode", cfg.CyberGuardMode)
+		score := float64(guardResult.Score) / CyberGuardMaxScore
+		scores := map[string]float64{ContentModerationCyberCategory: score}
+		log := s.buildLog(input, cfg, ContentModerationActionCyberBlock, true, ContentModerationCyberCategory, score, scores, guardText, nil, nil,
+			fmt.Sprintf("local_cyber_guard score=%d min=%d signals=%s", guardResult.Score, cfg.CyberGuardMinScore, strings.Join(guardResult.Signals, ",")))
+		// Reuse the Cyber evidence contract so the retained prompt obeys the
+		// same redaction, size cap and expiry as upstream-detected hits.
+		evidence := prepareCyberEvidence(BuildCyberEvidence(input.Body), cfg.HitRetentionDays, time.Now())
+		if evidence != nil {
+			log.InputExcerpt = cyberEvidenceExcerpt(evidence)
+		}
+		log.EngineMeta = &ContentModerationEngineMeta{
+			Engine:        "cyber_guard_local",
+			RulesVersion:  CyberGuardRulesVersion,
+			CyberEvidence: evidence,
+		}
+		log.MatchedKeyword = trimRunes(strings.Join(guardResult.Signals, ","), 255)
+		// Persist synchronously: this record is the only evidence of a locally
+		// blocked request and must not be lost to an async queue drop.
+		s.persistContentModerationLog(ctx, cfg, log, (ContentModerationInput{Text: guardText}).Hash(), true, cfg.CyberGuardMode == ContentModerationCyberGuardModeBlock)
+		if cfg.CyberGuardMode == ContentModerationCyberGuardModeBlock {
+			s.recordPreBlockSyncMetric(0, ContentModerationActionCyberBlock)
+			return &ContentModerationDecision{
+				Allowed:         false,
+				Blocked:         true,
+				Flagged:         true,
+				Message:         cfg.BlockMessage,
+				StatusCode:      cfg.BlockStatus,
+				HighestCategory: ContentModerationCyberCategory,
+				HighestScore:    score,
+				CategoryScores:  scores,
+				Action:          ContentModerationActionCyberBlock,
+			}, true
+		}
+		s.recordPreBlockSyncMetric(0, ContentModerationActionAllow)
+	}
+	return nil, false
 }

@@ -4,15 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -70,38 +67,22 @@ type ChannelMonitorV2CandyRepository interface {
 type ChannelMonitorV2CandyService struct {
 	config   ChannelMonitorV2Repository
 	repo     ChannelMonitorV2CandyRepository
-	groups   GroupRepository
-	gateway  *GatewayService
-	openAI   *OpenAIGatewayService
-	tests    *AccountTestService
+	groups   *PelicanGroupTestService
 	settings channelMonitorRuntimeReader
 	tick     sync.Mutex
 	now      func() time.Time
 }
 
-func ProvideChannelMonitorV2CandyService(repo ChannelMonitorV2Repository, groups GroupRepository, settings *SettingService, gateway *GatewayService, openAI *OpenAIGatewayService, tests *AccountTestService) *ChannelMonitorV2CandyService {
+func newChannelMonitorV2CandyService(repo ChannelMonitorV2Repository, groups *PelicanGroupTestService, settings channelMonitorRuntimeReader) *ChannelMonitorV2CandyService {
 	store, ok := repo.(ChannelMonitorV2CandyRepository)
 	if !ok || groups == nil {
 		return nil
 	}
-	return &ChannelMonitorV2CandyService{config: repo, repo: store, groups: groups, settings: settings, now: time.Now, gateway: gateway, openAI: openAI, tests: tests}
+	return &ChannelMonitorV2CandyService{config: repo, repo: store, groups: groups, settings: settings, now: time.Now}
 }
 
 func candyProbeIdentity(p ChannelMonitorV2CandyProbe) string {
 	return fmt.Sprintf("%d\x00%s\x00%s", p.GroupID, p.Model, p.ReasoningEffort)
-}
-
-func (s *ChannelMonitorV2CandyService) runLoop(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			s.RunDue(ctx, now)
-		}
-	}
 }
 
 func normalizeChannelMonitorV2CandyHistoryLimit(limit int) (int, error) {
@@ -141,7 +122,8 @@ func normalizeChannelMonitorV2CandyProbes(probes []ChannelMonitorV2CandyProbe) e
 		if p.ReasoningEffort == "" {
 			p.ReasoningEffort = "medium"
 		}
-		if !slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh"}, p.ReasoningEffort) {
+		p.ReasoningEffort = normalizePelicanReasoningEffort(p.ReasoningEffort)
+		if p.ReasoningEffort == "" {
 			return fmt.Errorf("%w: invalid candy reasoning effort", ErrChannelMonitorV2InvalidConfig)
 		}
 		if seen[candyProbeIdentity(*p)] {
@@ -160,7 +142,7 @@ func normalizeChannelMonitorV2CandyProbes(probes []ChannelMonitorV2CandyProbe) e
 
 func (s *ChannelMonitorV2CandyService) validateGroups(ctx context.Context, probes []ChannelMonitorV2CandyProbe) error {
 	for _, p := range probes {
-		group, err := s.groups.GetByID(ctx, p.GroupID)
+		group, err := s.groups.groups.GetByID(ctx, p.GroupID)
 		if err != nil || group == nil {
 			return fmt.Errorf("%w: candy group %d is unavailable", ErrChannelMonitorV2InvalidConfig, p.GroupID)
 		}
@@ -168,7 +150,12 @@ func (s *ChannelMonitorV2CandyService) validateGroups(ctx context.Context, probe
 	return nil
 }
 
-// RunDue runs explicitly enabled group checks on the cadence saved by the admin.
+// RunDue uses the same group scheduler, model mapping, account concurrency and
+// failover policy as /admin/pelican-tests. A wrong answer is retained and never
+// retried on another account to obtain a passing sample. It does not bill a user,
+// publish a showcase item, apply answer-based account actions, or enter passive
+// usage totals. Authentication/rate-limit health handling remains in the shared
+// account-test and gateway paths.
 func (s *ChannelMonitorV2CandyService) RunDue(ctx context.Context, now time.Time) {
 	if s == nil || !s.tick.TryLock() {
 		return
@@ -177,7 +164,7 @@ func (s *ChannelMonitorV2CandyService) RunDue(ctx context.Context, now time.Time
 	if err := s.repo.PruneCandyHistory(ctx, now); err != nil {
 		logger.LegacyPrintf("service.channel_monitor_v2", "candy retention failed: %v", err)
 	}
-	if s.settings == nil || !s.settings.GetChannelMonitorRuntime(ctx).PassiveAggregationAllowed() {
+	if s.settings == nil || !s.settings.GetChannelMonitorRuntime(ctx).V2Active() {
 		return
 	}
 	cfg, err := s.config.GetConfig(ctx)
@@ -212,10 +199,10 @@ func (s *ChannelMonitorV2CandyService) RunDue(ctx context.Context, now time.Time
 }
 
 func (s *ChannelMonitorV2CandyService) runOne(ctx context.Context, probe ChannelMonitorV2CandyProbe, cfg *ChannelMonitorV2Config, tick time.Time) {
-	if ctx.Err() != nil || !s.settings.GetChannelMonitorRuntime(ctx).PassiveAggregationAllowed() {
+	if ctx.Err() != nil || !s.settings.GetChannelMonitorRuntime(ctx).V2Active() {
 		return
 	}
-	group, err := s.groups.GetByID(ctx, probe.GroupID)
+	group, err := s.groups.groups.GetByID(ctx, probe.GroupID)
 	if err != nil || group == nil || group.Status != StatusActive {
 		return
 	}
@@ -252,19 +239,24 @@ func (s *ChannelMonitorV2CandyService) runOne(ctx context.Context, probe Channel
 	}()
 	runCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	answer, sampleErr := s.runGroupSample(runCtx, probe, group)
+	plan := &PelicanGroupTestPlan{GroupID: probe.GroupID, ModelID: probe.Model, PelicanConfig: &PelicanTestConfig{QuestionKind: "candy", Prompt: CandyPrompt, ReasoningEffort: probe.ReasoningEffort, ParallelCount: 1, ModelID: probe.Model}}
+	sample := s.groups.runSample(runCtx, plan, group)
 	result.LatencyMs = s.now().Sub(result.CheckedAt).Milliseconds()
 	if runCtx.Err() != nil {
 		result.Reason = "timeout"
 		return
 	}
-	if sampleErr != nil {
+	if sample == nil {
 		result.Reason = "probe_failed"
 		return
 	}
-	answer = strings.TrimSpace(answer)
+	answer := strings.TrimSpace(sample.ResponseText)
 	preview := []rune(answer)
 	result.AnswerPreview = string(preview[:min(len(preview), 512)])
+	if sample.Status != "success" && !strings.HasPrefix(sample.ErrorMessage, "answer_mismatch:") {
+		result.Reason = "probe_failed"
+		return
+	}
 	if answer == "" {
 		result.Reason = "empty_answer"
 		return
@@ -274,38 +266,6 @@ func (s *ChannelMonitorV2CandyService) runOne(ctx context.Context, probe Channel
 	if CandyAnswerCorrect(answer) {
 		result.Verdict = "correct"
 	}
-}
-
-const channelCandyReasoningEffort = "channel_monitor_candy_reasoning_effort"
-
-func (s *ChannelMonitorV2CandyService) runGroupSample(ctx context.Context, probe ChannelMonitorV2CandyProbe, group *Group) (string, error) {
-	var selected *AccountSelectionResult
-	var err error
-	if group.Platform == PlatformOpenAI {
-		selected, err = s.openAI.SelectAccountWithLoadAwareness(ctx, &group.ID, "", probe.Model, nil)
-	} else {
-		selected, err = s.gateway.SelectAccountWithLoadAwareness(ctx, &group.ID, "", probe.Model, nil, "", 0)
-	}
-	if err != nil || selected == nil || selected.Account == nil {
-		return "", fmt.Errorf("no schedulable account for group candy check")
-	}
-	if selected.ReleaseFunc != nil {
-		defer selected.ReleaseFunc()
-	}
-	if !selected.Acquired {
-		return "", fmt.Errorf("group candy check could not acquire an account slot")
-	}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = (&http.Request{}).WithContext(ctx)
-	c.Set(accountTestBackgroundKey, true)
-	c.Set(channelCandyReasoningEffort, probe.ReasoningEffort)
-	err = s.tests.TestIntelligence(c, selected.Account.ID, probe.Model, "candy")
-	answer, streamError := parseTestSSEOutput(w.Body.String())
-	if streamError != "" && err == nil {
-		err = fmt.Errorf("group candy check did not complete")
-	}
-	return answer, err
 }
 
 func (s *ChannelMonitorV2CandyService) attachHistory(ctx context.Context, matrix *ChannelMonitorV2Matrix, cfg *ChannelMonitorV2Config, admin bool) error {

@@ -41,49 +41,67 @@ func newUserGroupRateResolver(repo UserGroupRateRepository, cache *gocache.Cache
 	}
 }
 
-func (r *userGroupRateResolver) Resolve(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) float64 {
-	if r == nil || userID <= 0 || groupID <= 0 {
-		return groupDefaultMultiplier
-	}
+type cachedUserGroupRate struct {
+	Multiplier float64
+	Explicit   bool
+}
 
+func (r *userGroupRateResolver) Resolve(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) float64 {
+	defaultRate := func() float64 { return EffectiveGroupRateAt(groupID, groupDefaultMultiplier, time.Now()) }
+	if r == nil || userID <= 0 || groupID <= 0 {
+		return defaultRate()
+	}
 	key := fmt.Sprintf("%d:%d", userID, groupID)
+	resolve := func(v any) (float64, bool) {
+		switch x := v.(type) {
+		case cachedUserGroupRate:
+			if x.Explicit {
+				return x.Multiplier, true
+			}
+			return defaultRate(), true
+		case float64:
+			return x, true
+		}
+		return 0, false
+	}
 	if r.cache != nil {
-		if cached, ok := r.cache.Get(key); ok {
-			if multiplier, castOK := cached.(float64); castOK {
+		if v, ok := r.cache.Get(key); ok {
+			if rate, valid := resolve(v); valid {
 				userGroupRateCacheHitTotal.Add(1)
-				return multiplier
+				return rate
 			}
 		}
 	}
 	if r.repo == nil {
-		return groupDefaultMultiplier
+		return defaultRate()
 	}
 	userGroupRateCacheMissTotal.Add(1)
-
 	value, err, shared := r.sf.Do(key, func() (any, error) {
 		if r.cache != nil {
-			if cached, ok := r.cache.Get(key); ok {
-				if multiplier, castOK := cached.(float64); castOK {
-					userGroupRateCacheHitTotal.Add(1)
-					return multiplier, nil
+			if v, ok := r.cache.Get(key); ok {
+				if _, valid := resolve(v); valid {
+					return v, nil
 				}
 			}
 		}
-
 		userGroupRateCacheLoadTotal.Add(1)
-		userRate, repoErr := r.repo.GetByUserAndGroup(ctx, userID, groupID)
-		if repoErr != nil {
-			return nil, repoErr
+		userRate, e := r.repo.GetByUserAndGroup(ctx, userID, groupID)
+		if e != nil {
+			return nil, e
 		}
-
-		multiplier := groupDefaultMultiplier
+		entry := cachedUserGroupRate{}
 		if userRate != nil {
-			multiplier = *userRate
+			entry.Multiplier = *userRate
+			entry.Explicit = true
 		}
 		if r.cache != nil {
-			r.cache.Set(key, multiplier, r.cacheTTL)
+			if entry.Explicit {
+				r.cache.Set(key, entry.Multiplier, r.cacheTTL)
+			} else {
+				r.cache.Set(key, entry, r.cacheTTL)
+			}
 		}
-		return multiplier, nil
+		return entry, nil
 	})
 	if shared {
 		userGroupRateCacheSFSharedTotal.Add(1)
@@ -91,13 +109,10 @@ func (r *userGroupRateResolver) Resolve(ctx context.Context, userID, groupID int
 	if err != nil {
 		userGroupRateCacheFallbackTotal.Add(1)
 		logger.LegacyPrintf(r.logComponent, "get user group rate failed, fallback to group default: user=%d group=%d err=%v", userID, groupID, err)
-		return groupDefaultMultiplier
+		return defaultRate()
 	}
-
-	multiplier, ok := value.(float64)
-	if !ok {
-		userGroupRateCacheFallbackTotal.Add(1)
-		return groupDefaultMultiplier
+	if result, ok := resolve(value); ok {
+		return result
 	}
-	return multiplier
+	return defaultRate()
 }

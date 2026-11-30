@@ -9,6 +9,7 @@ import (
 
 // PricingSource 定价来源标识
 const (
+	PricingSourceGlobal   = "global"
 	PricingSourceGroup    = "group"
 	PricingSourceChannel  = "channel"
 	PricingSourceLiteLLM  = "litellm"
@@ -45,13 +46,15 @@ type ResolvedPricing struct {
 }
 
 // ModelPricingResolver 统一模型定价解析器。
-// 解析链：Group → Channel → LiteLLM → Fallback。
+// 解析链：Global → Group → Channel → LiteLLM → Fallback。
+// Global 为全站手动定价，命中则覆盖全部分组/账号；未命中走原链路。
 type ModelPricingResolver struct {
 	channelService *ChannelService
 	billingService *BillingService
+	globalPricing  *GlobalModelPricingService
 }
 
-// NewModelPricingResolver 创建定价解析器实例
+// NewModelPricingResolver 创建定价解析器实例（无全站定价，行为与原来一致）
 func NewModelPricingResolver(channelService *ChannelService, billingService *BillingService) *ModelPricingResolver {
 	return &ModelPricingResolver{
 		channelService: channelService,
@@ -59,19 +62,59 @@ func NewModelPricingResolver(channelService *ChannelService, billingService *Bil
 	}
 }
 
+// NewModelPricingResolverWithGlobal 创建带全站定价覆盖的解析器实例。
+func NewModelPricingResolverWithGlobal(channelService *ChannelService, billingService *BillingService, globalPricing *GlobalModelPricingService) *ModelPricingResolver {
+	return &ModelPricingResolver{
+		channelService: channelService,
+		billingService: billingService,
+		globalPricing:  globalPricing,
+	}
+}
+
 // PricingInput 定价解析输入
 type PricingInput struct {
-	Model   string
-	GroupID *int64 // nil 表示不检查渠道
-	Group   *Group
+	Model string
+	// BaseModel is an explicitly validated billing alias target. Override lookup
+	// keeps Model, while default rates and missing override fields use BaseModel.
+	// Default rates must identify that target; generic family guesses are excluded.
+	// Empty preserves the ordinary resolver behavior.
+	BaseModel string
+	GroupID   *int64 // nil 表示不检查渠道
+	Group     *Group
 }
 
 // Resolve 解析模型定价。
+// 0. 全站手动定价（命中则直接返回，覆盖全部分组/账号）
 // 1. 获取基础定价（LiteLLM → Fallback）
 // 2. 如果指定了 GroupID，查找渠道定价并覆盖
 func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) *ResolvedPricing {
 	longContextPricingEnabled := input.Group == nil || input.Group.LongContextPricingEnabled
-	if groupPricing := matchGroupModelPricing(input.Group, input.Model); groupPricing != nil {
+	baseModel := input.Model
+	if input.BaseModel != "" {
+		baseModel = input.BaseModel
+	}
+	basePricingModel := baseModel
+	if input.BaseModel != "" && !r.billingService.HasIdentifiedTokenPricing(baseModel) {
+		// Explicit alias overrides can be complete without a catalogue card.
+		// Keep matching overrides by name, but do not fill their gaps by guessing.
+		basePricingModel = ""
+	}
+	if r.globalPricing != nil {
+		globalPricing := r.globalPricing.Match(ctx, input.Model)
+		if globalPricing == nil && input.BaseModel != "" {
+			globalPricing = r.globalPricing.Match(ctx, baseModel)
+		}
+		if globalPricing != nil {
+			resolved := r.resolveGlobalPricing(globalPricing, basePricingModel)
+			resolved.longContextPricingEnabled = longContextPricingEnabled
+			return resolved
+		}
+	}
+	groupPricing := matchGroupModelPricing(input.Group, input.Model)
+	if groupPricing == nil && input.BaseModel != "" {
+		groupPricing = matchGroupModelPricing(input.Group, baseModel)
+	}
+	if groupPricing != nil {
 		// Group token cards only override the first-tier / flat rates.
 		// Long-context ladders come from official presets, gated by the checkbox.
 		if groupPricing.BillingMode == "" || groupPricing.BillingMode == BillingModeToken {
@@ -79,7 +122,7 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 			stripped.Intervals = nil
 			groupPricing = &stripped
 		}
-		resolved := r.resolveConfiguredPricing(groupPricing, input.Model, PricingSourceGroup)
+		resolved := r.resolveConfiguredPricing(groupPricing, basePricingModel, PricingSourceGroup)
 		resolved.longContextPricingEnabled = longContextPricingEnabled
 		return resolved
 	}
@@ -87,6 +130,9 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 	var chPricing *ChannelModelPricing
 	if input.GroupID != nil && r.channelService != nil {
 		chPricing = r.lookupChannelPricingNormalized(ctx, *input.GroupID, input.Model)
+		if chPricing == nil && input.BaseModel != "" {
+			chPricing = r.lookupChannelPricingNormalized(ctx, *input.GroupID, baseModel)
+		}
 		if chPricing != nil {
 			mode := chPricing.BillingMode
 			if mode == "" {
@@ -106,7 +152,7 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 	}
 
 	// 1. 获取基础定价
-	basePricing, source := r.resolveBasePricing(input.Model)
+	basePricing, source := r.resolveBasePricing(basePricingModel)
 
 	resolved := &ResolvedPricing{
 		Mode:                   BillingModeToken,
@@ -125,6 +171,65 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 		r.applyChannelOverrides(ctx, *input.GroupID, input.Model, resolved)
 	}
 
+	return resolved
+}
+
+// resolveGlobalPricing 解析全站覆盖定价。与渠道覆盖不同：全站条目未填写的
+// 价格项保持原值（不归零），只有管理员显式设置的价格才覆盖。“未手动设置
+// 价格的则按原来的”是全站定价的承诺语义。
+func (r *ModelPricingResolver) resolveGlobalPricing(config *ChannelModelPricing, model string) *ResolvedPricing {
+	mode := config.BillingMode
+	if mode == "" {
+		mode = BillingModeToken
+	}
+	resolved := &ResolvedPricing{Mode: mode, Source: PricingSourceGlobal, channelPricing: config}
+	if mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo {
+		r.applyRequestTierOverrides(config, resolved)
+		return resolved
+	}
+	base, _ := r.resolveBasePricing(model)
+	if base == nil {
+		base = &ModelPricing{}
+	} else {
+		cloned := *base
+		base = &cloned
+	}
+	resolved.BasePricing = base
+	if config.InputPrice != nil {
+		base.InputPricePerTokenPriority = channelTierOverridePrice(base.InputPricePerToken, base.InputPricePerTokenPriority, *config.InputPrice)
+		base.InputPricePerToken = *config.InputPrice
+	}
+	if config.OutputPrice != nil {
+		base.OutputPricePerTokenPriority = channelTierOverridePrice(base.OutputPricePerToken, base.OutputPricePerTokenPriority, *config.OutputPrice)
+		base.OutputPricePerToken = *config.OutputPrice
+	}
+	if config.CacheWritePrice != nil {
+		base.CacheCreationPricePerTokenPriority = channelTierOverridePrice(base.CacheCreationPricePerToken, base.CacheCreationPricePerTokenPriority, *config.CacheWritePrice)
+		base.CacheCreationPricePerToken = *config.CacheWritePrice
+		base.CacheCreationPriceExplicit = true
+		base.CacheCreation5mPrice = *config.CacheWritePrice
+		if config.CacheWrite1hPrice == nil {
+			base.CacheCreation1hPrice = *config.CacheWritePrice
+		}
+	}
+	if config.CacheWrite1hPrice != nil {
+		base.CacheCreation1hPrice = *config.CacheWrite1hPrice
+		base.SupportsCacheBreakdown = true
+		resolved.SupportsCacheBreakdown = true
+	} else {
+		resolved.SupportsCacheBreakdown = base.SupportsCacheBreakdown
+	}
+	if config.CacheReadPrice != nil {
+		base.CacheReadPricePerTokenPriority = channelTierOverridePrice(base.CacheReadPricePerToken, base.CacheReadPricePerTokenPriority, *config.CacheReadPrice)
+		base.CacheReadPricePerToken = *config.CacheReadPrice
+	}
+	if config.ImageOutputPrice != nil {
+		base.ImageOutputPricePerToken = *config.ImageOutputPrice
+		base.ImageOutputPriceExplicit = true
+	}
+	if config.ImageInputPrice != nil {
+		base.ImageInputPricePerToken = *config.ImageInputPrice
+	}
 	return resolved
 }
 
@@ -169,6 +274,9 @@ func matchGroupModelPricing(group *Group, model string) *ChannelModelPricing {
 
 // resolveBasePricing 从 LiteLLM 或 Fallback 获取基础定价
 func (r *ModelPricingResolver) resolveBasePricing(model string) (*ModelPricing, string) {
+	if model == "" {
+		return nil, PricingSourceFallback
+	}
 	pricing, err := r.billingService.GetModelPricing(model)
 	if err != nil {
 		slog.Debug("failed to get model pricing from LiteLLM, using fallback",
@@ -248,7 +356,6 @@ func (r *ModelPricingResolver) applyTokenOverrides(chPricing *ChannelModelPricin
 	}
 	resolved.BasePricing.FastMultiplier = chPricing.FastMultiplier
 	resolved.BasePricing.FlexMultiplier = chPricing.FlexMultiplier
-	resolved.BasePricing.UltrafastMultiplierOverride = chPricing.UltrafastMultiplier
 	resolved.BasePricing.ReasoningEffortMultipliers = maps.Clone(chPricing.ReasoningEffortMultipliers)
 	applyChannelImagePriceOverrides(chPricing, resolved.BasePricing)
 

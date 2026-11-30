@@ -21,6 +21,14 @@ func NewContentModerationRepository(db *sql.DB) service.ContentModerationReposit
 }
 
 func (r *contentModerationRepository) CreateLog(ctx context.Context, log *service.ContentModerationLog) error {
+	return createModerationLog(ctx, r.db, log)
+}
+
+type moderationLogQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func createModerationLog(ctx context.Context, db moderationLogQuerier, log *service.ContentModerationLog) error {
 	if log == nil {
 		return nil
 	}
@@ -56,22 +64,22 @@ func (r *contentModerationRepository) CreateLog(ctx context.Context, log *servic
 	if log.UpstreamLatencyMS != nil {
 		latency = *log.UpstreamLatencyMS
 	}
-	err = r.db.QueryRowContext(ctx, `
+	err = db.QueryRowContext(ctx, `
 INSERT INTO content_moderation_logs (
     request_id, user_id, user_email, api_key_id, api_key_name, group_id, group_name,
     endpoint, provider, model, mode, action, flagged, highest_category, highest_score,
     category_scores, threshold_snapshot, input_excerpt, upstream_latency_ms, error,
-    violation_count, auto_banned, email_sent, queue_delay_ms, matched_keyword, engine_meta
+    violation_count, auto_banned, email_sent, queue_delay_ms, matched_keyword, overturned, engine_meta
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7,
     $8, $9, $10, $11, $12, $13, $14, $15,
     $16::jsonb, $17::jsonb, $18, $19, $20,
-    $21, $22, $23, $24, $25, $26::jsonb
+    $21, $22, $23, $24, $25, $26, $27::jsonb
 ) RETURNING id, created_at`,
 		log.RequestID, userID, log.UserEmail, apiKeyID, log.APIKeyName, groupID, log.GroupName,
 		log.Endpoint, log.Provider, log.Model, log.Mode, log.Action, log.Flagged, log.HighestCategory, log.HighestScore,
 		string(categoryScores), string(thresholdSnapshot), log.InputExcerpt, latency, log.Error,
-		log.ViolationCount, log.AutoBanned, log.EmailSent, nullableIntPtr(log.QueueDelayMS), log.MatchedKeyword, engineMeta,
+		log.ViolationCount, log.AutoBanned, log.EmailSent, nullableIntPtr(log.QueueDelayMS), log.MatchedKeyword, log.Overturned, engineMeta,
 	).Scan(&log.ID, &log.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("insert content moderation log: %w", err)
@@ -105,7 +113,7 @@ SELECT
     l.id, l.request_id, l.user_id, l.user_email, l.api_key_id, l.api_key_name, l.group_id, l.group_name,
     l.endpoint, l.provider, l.model, l.mode, l.action, l.flagged, l.highest_category, l.highest_score,
     l.category_scores, l.threshold_snapshot, l.input_excerpt, l.upstream_latency_ms, l.error,
-    l.violation_count, l.auto_banned, l.email_sent, COALESCE(u.status, ''), l.queue_delay_ms, l.matched_keyword, l.created_at, l.engine_meta
+    l.violation_count, l.auto_banned, l.email_sent, COALESCE(u.status, ''), l.queue_delay_ms, l.matched_keyword, l.overturned, l.created_at, l.engine_meta
 FROM content_moderation_logs l
 LEFT JOIN users u ON u.id = l.user_id `+whereSQL+`
 ORDER BY l.created_at DESC, l.id DESC
@@ -150,6 +158,7 @@ LIMIT $`+fmt.Sprint(len(queryArgs)-1)+` OFFSET $`+fmt.Sprint(len(queryArgs)),
 			&item.UserStatus,
 			&queueDelay,
 			&item.MatchedKeyword,
+			&item.Overturned,
 			&item.CreatedAt,
 			&engineRaw,
 		); err != nil {
@@ -197,6 +206,7 @@ func (r *contentModerationRepository) CountFlaggedByUserSince(ctx context.Contex
 		return 0, nil
 	}
 	// SQL 中的 'cyber_policy' 字面量须与 service.ContentModerationActionCyberPolicy 保持一致。
+	// security_policy_* 由分组安全策略写入，只做会话处置，恒不参与封号计数。
 	// 'cyber_log_only' matches service.ContentModerationModeCyberLogOnly; these
 	// events remain evidence but never become penalties after allowlist removal.
 	var count int
@@ -214,6 +224,7 @@ WHERE user_id = $1
   AND mode <> 'cyber_log_only'
   AND mode <> 'risk_control_log_only'
   AND ($3::bool IS FALSE OR action <> 'cyber_policy')
+  AND action NOT IN ('security_policy_block', 'security_policy_session_block')
   AND created_at >= $2
   AND created_at > COALESCE((SELECT at FROM last_auto_ban), '-infinity'::timestamptz)
 `, userID, since, excludeCyberPolicy).Scan(&count)
@@ -231,6 +242,15 @@ func (r *contentModerationRepository) UpdateLogEmailSent(ctx context.Context, id
 	return nil
 }
 
+// UpdateLogOverturned 标记模型复核推翻（分组安全策略专用）。
+func (r *contentModerationRepository) UpdateLogOverturned(ctx context.Context, id int64) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE content_moderation_logs SET overturned = TRUE WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("update content moderation log overturned: %w", err)
+	}
+	return nil
+}
+
 func (r *contentModerationRepository) CleanupExpiredLogs(ctx context.Context, hitBefore time.Time, nonHitBefore time.Time) (*service.ContentModerationCleanupResult, error) {
 	result := &service.ContentModerationCleanupResult{FinishedAt: time.Now()}
 	if r == nil || r.db == nil {
@@ -238,7 +258,8 @@ func (r *contentModerationRepository) CleanupExpiredLogs(ctx context.Context, hi
 	}
 	hitExec, err := r.db.ExecContext(ctx, `
 DELETE FROM content_moderation_logs
-WHERE flagged = TRUE AND created_at < $1
+WHERE flagged = TRUE AND (created_at < $1
+ OR (action IN ('cyber_policy', 'cyber_block', 'jailbreak_block') AND NULLIF(engine_meta #>> '{cyber_evidence,expires_at}', '')::timestamptz <= NOW()))
 `, hitBefore)
 	if err != nil {
 		return nil, fmt.Errorf("delete expired hit content moderation logs: %w", err)
@@ -266,7 +287,7 @@ func nullableIntPtr(value *int) any {
 }
 
 func buildContentModerationLogWhere(filter service.ContentModerationLogFilter) ([]string, []any) {
-	where := []string{"l.id IS NOT NULL"}
+	where := []string{"l.id IS NOT NULL", "(l.action NOT IN ('cyber_policy', 'cyber_block', 'jailbreak_block') OR NULLIF(l.engine_meta #>> '{cyber_evidence,expires_at}', '') IS NULL OR (l.engine_meta #>> '{cyber_evidence,expires_at}')::timestamptz > NOW())"}
 	args := make([]any, 0)
 	add := func(expr string, value any) {
 		args = append(args, value)
@@ -276,13 +297,11 @@ func buildContentModerationLogWhere(filter service.ContentModerationLogFilter) (
 	case "hit", "flagged":
 		where = append(where, "l.flagged = TRUE")
 	case "blocked", "block":
-		where = append(where, "l.action IN ('block', 'keyword_block', 'hash_block')")
+		where = append(where, "l.action IN ('block', 'keyword_block', 'hash_block', 'cyber_block', 'jailbreak_block')")
 	case "pass", "allow":
 		where = append(where, "l.flagged = FALSE AND l.error = ''")
 	case "error":
-		// image_safety keeps the upstream rejection in error; it is a hit, not an
-		// audit failure. Literal must match service.ContentModerationActionImageSafety.
-		where = append(where, "l.error <> '' AND l.action <> 'image_safety'")
+		where = append(where, "l.error <> ''")
 	}
 	if filter.GroupID != nil {
 		add("l.group_id = $%d", *filter.GroupID)

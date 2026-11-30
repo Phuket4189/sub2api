@@ -103,8 +103,8 @@ func PreviewProfitAdmission(inputs []ProfitPreviewGroupInput, evalAt time.Time) 
 		}
 
 		peak := group.PeakMultiplierAt(evalAt)
-		defaultD := group.RateMultiplier * peak
-		minRate := group.RateMultiplier
+		defaultD := group.EffectiveRateMultiplier() * peak
+		minRate := group.EffectiveRateMultiplier()
 		for _, override := range in.UserOverrides {
 			if math.IsNaN(override) || math.IsInf(override, 0) || override < 0 {
 				continue
@@ -130,7 +130,7 @@ func PreviewProfitAdmission(inputs []ProfitPreviewGroupInput, evalAt time.Time) 
 			admittedDefault := verdict.Class == ProfitPreviewClassAdmitted
 			admittedMinD := admittedDefault && !verdict.RejectedUnderMinD
 			for _, model := range in.Models {
-				if !account.IsModelSupported(model) {
+				if !account.IsModelSupportedInGroup(&group.ID, model) {
 					continue
 				}
 				verdict.SupportedModels = append(verdict.SupportedModels, model)

@@ -39,6 +39,17 @@ func resolveAccountStatsCost(
 	upstreamPriceFactor float64,
 	reasoningEfforts ...string,
 ) *float64 {
+	return resolveAccountStatsCostWithBaseModel(ctx, channelService, billingService, accountID, groupID, upstreamModel, "", tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEfforts...)
+}
+
+// Explicit account-statistics overrides continue to match the actual alias.
+// Only the default model card uses a validated managed-account billing target.
+func resolveAccountStatsCostWithBaseModel(
+	ctx context.Context, channelService *ChannelService, billingService *BillingService,
+	accountID, groupID int64, upstreamModel, baseModel string, tokens UsageTokens,
+	requestCount int, totalCost float64, serviceTier string, pricingAt time.Time,
+	longContextPricingEnabled bool, upstreamPriceFactor float64, reasoningEfforts ...string,
+) *float64 {
 	reasoningEffort := ""
 	if len(reasoningEfforts) > 0 {
 		reasoningEffort = reasoningEfforts[0]
@@ -69,6 +80,12 @@ func resolveAccountStatsCost(
 
 	// 优先级 3：模型定价文件（LiteLLM）默认价格
 	if billingService != nil {
+		if baseModel != "" {
+			if !billingService.HasIdentifiedTokenPricing(baseModel) {
+				return nil
+			}
+			upstreamModel = baseModel
+		}
 		cost := tryModelFilePricing(billingService, upstreamModel, tokens, serviceTier, pricingAt, longContextPricingEnabled, reasoningEffort)
 		if cost != nil && upstreamPriceFactor > 0 {
 			*cost *= upstreamPriceFactor
@@ -250,7 +267,7 @@ func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *
 	}
 	cacheCreationCost := float64(tokens.CacheCreationTokens) * deref(p.CacheWritePrice)
 	if p.CacheWrite1hPrice != nil {
-		cache5m, cache1h := allocateCacheCreationBillingTokens(tokens)
+		cache5m, cache1h := normalizeCacheCreationBreakdown(tokens)
 		if cache5m > 0 || cache1h > 0 {
 			cacheCreationCost = float64(cache5m)*deref(p.CacheWritePrice) +
 				float64(cache1h)*deref(p.CacheWrite1hPrice)
@@ -284,6 +301,7 @@ func applyAccountStatsCost(
 	pricingAt time.Time,
 	longContextPricingEnabled bool,
 	upstreamPriceFactor float64,
+	baseModels ...string,
 ) {
 	model := upstreamModel
 	if model == "" {
@@ -301,8 +319,12 @@ func applyAccountStatsCost(
 	if usageLog != nil && usageLog.ReasoningEffort != nil {
 		reasoningEffort = *usageLog.ReasoningEffort
 	}
-	usageLog.AccountStatsCost = resolveAccountStatsCost(
-		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort,
+	baseModel := ""
+	if len(baseModels) > 0 {
+		baseModel = baseModels[0]
+	}
+	usageLog.AccountStatsCost = resolveAccountStatsCostWithBaseModel(
+		ctx, cs, bs, accountID, groupID, model, baseModel, tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort,
 	)
 }
 

@@ -40,6 +40,12 @@ func LookupVideoBillingResolution(resolution string) (string, bool) {
 		return VideoBillingResolution480P, true
 	case "720", "720p", "hd":
 		return VideoBillingResolution720P, true
+	case "768", "768p":
+		return "768p", true
+	case "2k", "1440", "1440p":
+		return "2k", true
+	case "4k", "2160", "2160p":
+		return "4k", true
 	case "1080", "1080p", "full_hd", "full-hd", "fhd":
 		return VideoBillingResolution1080P, true
 	default:

@@ -1,10 +1,8 @@
 package admin
 
 import (
-	"context"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -14,30 +12,30 @@ import (
 // ScheduledTestHandler handles admin scheduled-test-plan management.
 type ScheduledTestHandler struct {
 	scheduledTestSvc *service.ScheduledTestService
-	accountTestSvc   *service.AccountTestService
 }
 
 // NewScheduledTestHandler creates a new ScheduledTestHandler.
-func NewScheduledTestHandler(scheduledTestSvc *service.ScheduledTestService, accountTestSvc *service.AccountTestService) *ScheduledTestHandler {
-	return &ScheduledTestHandler{scheduledTestSvc: scheduledTestSvc, accountTestSvc: accountTestSvc}
+func NewScheduledTestHandler(scheduledTestSvc *service.ScheduledTestService) *ScheduledTestHandler {
+	return &ScheduledTestHandler{scheduledTestSvc: scheduledTestSvc}
 }
 
 type createScheduledTestPlanRequest struct {
-	TestKind       string `json:"test_kind" binding:"omitempty,oneof=connection candy"`
-	AccountID      int64  `json:"account_id" binding:"required"`
-	ModelID        string `json:"model_id"`
-	CronExpression string `json:"cron_expression" binding:"required"`
-	Enabled        *bool  `json:"enabled"`
-	MaxResults     int    `json:"max_results"`
-	AutoRecover    *bool  `json:"auto_recover"`
+	PelicanConfig  *service.PelicanTestConfig `json:"pelican_config"`
+	AccountID      int64                      `json:"account_id" binding:"required"`
+	ModelID        string                     `json:"model_id"`
+	CronExpression string                     `json:"cron_expression" binding:"required"`
+	Enabled        *bool                      `json:"enabled"`
+	MaxResults     int                        `json:"max_results"`
+	AutoRecover    *bool                      `json:"auto_recover"`
 }
 
 type updateScheduledTestPlanRequest struct {
-	ModelID        string `json:"model_id"`
-	CronExpression string `json:"cron_expression"`
-	Enabled        *bool  `json:"enabled"`
-	MaxResults     int    `json:"max_results"`
-	AutoRecover    *bool  `json:"auto_recover"`
+	PelicanConfig  *service.PelicanTestConfig `json:"pelican_config"`
+	ModelID        string                     `json:"model_id"`
+	CronExpression string                     `json:"cron_expression"`
+	Enabled        *bool                      `json:"enabled"`
+	MaxResults     int                        `json:"max_results"`
+	AutoRecover    *bool                      `json:"auto_recover"`
 }
 
 // ListByAccount GET /admin/accounts/:id/scheduled-test-plans
@@ -65,11 +63,11 @@ func (h *ScheduledTestHandler) Create(c *gin.Context) {
 	}
 
 	plan := &service.ScheduledTestPlan{
-		TestKind:       req.TestKind,
 		AccountID:      req.AccountID,
+		PelicanConfig:  req.PelicanConfig,
 		ModelID:        req.ModelID,
 		CronExpression: req.CronExpression,
-		Enabled:        req.TestKind != "candy",
+		Enabled:        true,
 		MaxResults:     req.MaxResults,
 	}
 	if req.Enabled != nil {
@@ -79,59 +77,12 @@ func (h *ScheduledTestHandler) Create(c *gin.Context) {
 		plan.AutoRecover = *req.AutoRecover
 	}
 
-	if plan.TestKind == "candy" {
-		if err := h.accountTestSvc.ValidateCandyAccount(c.Request.Context(), plan.AccountID, plan.ModelID); err != nil {
-			response.BadRequest(c, err.Error())
-			return
-		}
-	}
 	created, err := h.scheduledTestSvc.CreatePlan(c.Request.Context(), plan)
 	if err != nil {
 		response.BadRequest(c, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, created)
-}
-
-func (h *ScheduledTestHandler) CandyHistory(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil || id <= 0 {
-		response.BadRequest(c, "invalid account id")
-		return
-	}
-	rows, err := h.scheduledTestSvc.CandyHistory(c.Request.Context(), id)
-	if err != nil {
-		response.InternalError(c, "could not read test history")
-		return
-	}
-	response.Success(c, rows)
-}
-
-func (h *ScheduledTestHandler) RunCandy(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	var req struct {
-		ModelID string `json:"model_id" binding:"required,max=200"`
-	}
-	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil {
-		response.BadRequest(c, "invalid account or model")
-		return
-	}
-	if err := h.accountTestSvc.ValidateCandyAccount(c.Request.Context(), id, req.ModelID); err != nil {
-		response.BadRequest(c, err.Error())
-		return
-	}
-	result, err := h.accountTestSvc.RunPlanTest(c.Request.Context(), id, req.ModelID, "candy")
-	if err != nil {
-		response.InternalError(c, "could not run candy test")
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-	defer cancel()
-	if err = h.scheduledTestSvc.SaveManualCandy(ctx, id, req.ModelID, result); err != nil {
-		response.InternalError(c, "could not save candy result")
-		return
-	}
-	response.Success(c, result)
 }
 
 // Update PUT /admin/scheduled-test-plans/:id
@@ -154,6 +105,17 @@ func (h *ScheduledTestHandler) Update(c *gin.Context) {
 		return
 	}
 
+	if req.PelicanConfig != nil {
+		if existing.PelicanConfig == nil {
+			response.BadRequest(c, "cannot change test type")
+			return
+		}
+		if (existing.PelicanConfig.Quality == nil) != (req.PelicanConfig.Quality == nil) {
+			response.BadRequest(c, "cannot change quality test type")
+			return
+		}
+		existing.PelicanConfig = req.PelicanConfig
+	}
 	if req.ModelID != "" {
 		existing.ModelID = req.ModelID
 	}
@@ -206,10 +168,115 @@ func (h *ScheduledTestHandler) ListResults(c *gin.Context) {
 		limit = l
 	}
 
-	results, err := h.scheduledTestSvc.ListResults(c.Request.Context(), planID, limit)
+	if limit > 100 {
+		limit = 100
+	}
+	results, err := h.scheduledTestSvc.ListResults(c.Request.Context(), planID, limit, c.Query("include_content") != "false")
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, results)
+}
+
+func (h *ScheduledTestHandler) GetResult(c *gin.Context) {
+	planID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "invalid plan id")
+		return
+	}
+	resultID, err := strconv.ParseInt(c.Param("resultID"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "invalid result id")
+		return
+	}
+	result, err := h.scheduledTestSvc.GetResult(c.Request.Context(), planID, resultID)
+	if err != nil {
+		response.NotFound(c, "result not found or expired")
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// ListPelicanHistory returns account-independent summaries for the record dashboard.
+func (h *ScheduledTestHandler) ListPelicanHistory(c *gin.Context) {
+	beforeID, err := strconv.ParseInt(c.DefaultQuery("before_id", "0"), 10, 64)
+	if err != nil || beforeID < 0 {
+		response.BadRequest(c, "invalid before_id")
+		return
+	}
+	page, err := h.scheduledTestSvc.ListPelicanHistory(c.Request.Context(), beforeID, 100)
+	if err != nil {
+		response.InternalError(c, "Failed to load pelican history")
+		return
+	}
+	c.JSON(http.StatusOK, page)
+}
+
+func (h *ScheduledTestHandler) ListQualityPlans(c *gin.Context) {
+	plans, err := h.scheduledTestSvc.ListQualityPlans(c.Request.Context())
+	if err != nil {
+		response.InternalError(c, "Failed to load quality plans")
+		return
+	}
+	if plans == nil {
+		plans = []*service.ScheduledTestPlan{}
+	}
+	c.JSON(http.StatusOK, plans)
+}
+func (h *ScheduledTestHandler) TriggerQuality(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "invalid plan id")
+		return
+	}
+	if err = h.scheduledTestSvc.TriggerQuality(c.Request.Context(), id); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "queued"})
+}
+
+func (h *ScheduledTestHandler) ListQualityHistory(c *gin.Context) {
+	beforeID, err := strconv.ParseInt(c.DefaultQuery("before_id", "0"), 10, 64)
+	if err != nil || beforeID < 0 {
+		response.BadRequest(c, "invalid before_id")
+		return
+	}
+	page, err := h.scheduledTestSvc.ListQualityHistory(c.Request.Context(), beforeID)
+	if err != nil {
+		response.InternalError(c, "Failed to load quality operation history")
+		return
+	}
+	c.JSON(http.StatusOK, page)
+}
+
+// ObserverGuard resolves plan IDs to accounts before any plan/result operation.
+func (h *ScheduledTestHandler) ObserverGuard(accounts *AccountHandler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx := c.Request.Context()
+		if _, scoped := service.ObserverGroupIDs(ctx); !scoped || c.Param("id") == "" {
+			c.Next()
+			return
+		}
+		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "invalid plan id")
+			c.Abort()
+			return
+		}
+		plan, err := h.scheduledTestSvc.GetPlan(ctx, id)
+		if err != nil || plan == nil {
+			response.ErrorFrom(c, service.ErrObserverScope)
+			c.Abort()
+			return
+		}
+		account, err := accounts.adminService.GetAccount(ctx, plan.AccountID)
+		if err != nil || !service.ObserverCanManageAccount(ctx, account) {
+			response.ErrorFrom(c, service.ErrObserverScope)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
 }

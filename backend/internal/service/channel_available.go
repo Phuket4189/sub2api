@@ -14,17 +14,19 @@ import (
 // 订阅 vs 标准（SubscriptionType）、默认倍率（RateMultiplier）与高峰倍率规则。
 // 用户专属倍率不在这里暴露，前端自己通过 /groups/rates 拉取，和 API 密钥页面保持一致。
 type AvailableGroupRef struct {
-	ID                 int64
-	Name               string
-	I18n               GroupI18n
-	Platform           string
-	SubscriptionType   string
-	RateMultiplier     float64
-	PeakRateEnabled    bool
-	PeakStart          string
-	PeakEnd            string
-	PeakRateMultiplier float64
-	IsExclusive        bool
+	StandardRateMultiplier float64
+	PricingOffer           *GroupPriceOffer
+	ID                     int64
+	Name                   string
+	I18n                   GroupI18n
+	Platform               string
+	SubscriptionType       string
+	RateMultiplier         float64
+	PeakRateEnabled        bool
+	PeakStart              string
+	PeakEnd                string
+	PeakRateMultiplier     float64
+	IsExclusive            bool
 }
 
 // AvailableChannel 可用渠道视图：用于「可用渠道」页面展示渠道基础信息 +
@@ -65,17 +67,19 @@ func (s *ChannelService) ListAvailable(ctx context.Context) ([]AvailableChannel,
 	for i := range groups {
 		g := groups[i]
 		groupByID[g.ID] = AvailableGroupRef{
-			ID:                 g.ID,
-			Name:               g.Name,
-			I18n:               g.I18n,
-			Platform:           g.Platform,
-			SubscriptionType:   g.SubscriptionType,
-			RateMultiplier:     g.RateMultiplier,
-			PeakRateEnabled:    g.PeakRateEnabled,
-			PeakStart:          g.PeakStart,
-			PeakEnd:            g.PeakEnd,
-			PeakRateMultiplier: g.PeakRateMultiplier,
-			IsExclusive:        g.IsExclusive,
+			ID:                     g.ID,
+			Name:                   g.Name,
+			I18n:                   g.I18n,
+			Platform:               g.Platform,
+			SubscriptionType:       g.SubscriptionType,
+			RateMultiplier:         g.EffectiveRateMultiplier(),
+			StandardRateMultiplier: GroupStandardRate(g.ID, g.RateMultiplier),
+			PricingOffer:           GetGroupPriceOffer(g.ID),
+			PeakRateEnabled:        g.PeakRateEnabled,
+			PeakStart:              g.PeakStart,
+			PeakEnd:                g.PeakEnd,
+			PeakRateMultiplier:     g.PeakRateMultiplier,
+			IsExclusive:            g.IsExclusive,
 		}
 	}
 
@@ -124,6 +128,7 @@ func (s *ChannelService) ListAvailable(ctx context.Context) ([]AvailableChannel,
 // 可用渠道与模型广场共用。
 func fillGlobalPricingFallback(pricingService *PricingService, models []SupportedModel) {
 	for i := range models {
+		defer func(i int) { models[i].Pricing = phuketDisplayReasoningPricing(models[i].Name, models[i].Pricing) }(i)
 		if pricingService != nil && pricingNeedsFallback(models[i].Pricing) {
 			if lp := pricingService.GetModelPricing(models[i].Name); lp != nil {
 				models[i].Pricing = synthesizePricingFromLiteLLM(lp, models[i].Pricing)

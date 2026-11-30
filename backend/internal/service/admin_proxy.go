@@ -166,6 +166,7 @@ func (s *adminServiceImpl) DeleteProxy(ctx context.Context, id int64) error {
 	if count > 0 {
 		return ErrProxyInUse
 	}
+	// 分组专属代理功能已下线：分组绑定不再阻止代理删除。
 	return s.proxyRepo.Delete(ctx, id)
 }
 
@@ -191,6 +192,7 @@ func (s *adminServiceImpl) BatchDeleteProxies(ctx context.Context, ids []int64) 
 			})
 			continue
 		}
+		// 分组专属代理功能已下线：分组绑定不再阻止代理删除。
 		if err := s.proxyRepo.Delete(ctx, id); err != nil {
 			result.Skipped = append(result.Skipped, ProxyBatchDeleteSkipped{
 				ID:     id,
@@ -209,6 +211,17 @@ func (s *adminServiceImpl) GetProxyAccounts(ctx context.Context, proxyID int64) 
 }
 
 func (s *adminServiceImpl) CheckProxyExists(ctx context.Context, host string, port int, username, password string) (bool, error) {
+	return s.proxyRepo.ExistsByHostPortAuth(ctx, host, port, username, password)
+}
+
+// CheckProxyExistsWithProtocol is an optional protocol-aware variant used by
+// batch import. Keep CheckProxyExists unchanged for older service consumers.
+func (s *adminServiceImpl) CheckProxyExistsWithProtocol(ctx context.Context, protocol, host string, port int, username, password string) (bool, error) {
+	if checker, ok := s.proxyRepo.(interface {
+		ExistsByProtocolHostPortAuth(context.Context, string, string, int, string, string) (bool, error)
+	}); ok {
+		return checker.ExistsByProtocolHostPortAuth(ctx, protocol, host, port, username, password)
+	}
 	return s.proxyRepo.ExistsByHostPortAuth(ctx, host, port, username, password)
 }
 
@@ -300,8 +313,6 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 	result.ExitIP = exitInfo.IP
 	result.Country = exitInfo.Country
 	result.CountryCode = exitInfo.CountryCode
-	result.Region = exitInfo.Region
-	result.City = exitInfo.City
 	result.BaseLatencyMs = latencyMs
 	result.Items = append(result.Items, ProxyQualityCheckItem{
 		Target:    "base_connectivity",
@@ -589,10 +600,6 @@ func (s *adminServiceImpl) attachProxyLatency(ctx context.Context, proxies []Pro
 		proxies[i].QualityGrade = info.QualityGrade
 		proxies[i].QualitySummary = info.QualitySummary
 		proxies[i].QualityChecked = info.QualityCheckedAt
-		if !info.UpdatedAt.IsZero() {
-			checkedAt := info.UpdatedAt
-			proxies[i].LatencyChecked = &checkedAt
-		}
 	}
 }
 

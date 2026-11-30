@@ -111,8 +111,8 @@ func normalizeUserRole(role, fallback string) (string, error) {
 	if role == "" {
 		return fallback, nil
 	}
-	if role != RoleAdmin && role != RoleUser {
-		return "", fmt.Errorf("invalid role: %q (must be %s or %s)", role, RoleAdmin, RoleUser)
+	if !IsAdminRole(role) && role != RoleUser && role != RoleObserver {
+		return "", fmt.Errorf("invalid role: %q (must be %s, %s, %s or %s)", role, RoleSuperAdmin, RoleAdmin, RoleUser, RoleObserver)
 	}
 	return role, nil
 }
@@ -131,54 +131,58 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 		return nil, err
 	}
 
+	if err := s.authorizeUserRoleChange(ctx, input.ActorAdminID, nil, role); err != nil {
+		return nil, err
+	}
+	if err := s.validateGroupIDsExist(ctx, input.ObserverGroupIDs); err != nil {
+		return nil, err
+	}
+	if role != RoleObserver {
+		input.ObserverGroupIDs = []int64{}
+	}
 	user := &User{
-		Email:         input.Email,
-		Username:      input.Username,
-		Notes:         input.Notes,
-		Role:          role,
-		Balance:       balance,
-		Concurrency:   input.Concurrency,
-		RPMLimit:      input.RPMLimit,
-		Status:        StatusActive,
-		AllowedGroups: input.AllowedGroups,
+		Email:            input.Email,
+		Username:         input.Username,
+		Notes:            input.Notes,
+		Role:             role,
+		Balance:          balance,
+		Concurrency:      input.Concurrency,
+		RPMLimit:         input.RPMLimit,
+		Status:           StatusActive,
+		AllowedGroups:    input.AllowedGroups,
+		ObserverGroupIDs: input.ObserverGroupIDs,
 
 		RestrictPublicGroups: input.RestrictPublicGroups,
 	}
 	if err := user.SetPassword(input.Password); err != nil {
 		return nil, err
 	}
-	if err := s.userRepo.Create(ctx, user); err != nil {
+	if err := s.userRepo.Create(WithUserManagementActor(ctx, input.ActorAdminID), user); err != nil {
 		return nil, err
 	}
 	// 创建管理员属权限敏感操作，落审计日志（含操作者），便于事后追溯。
-	if user.Role == RoleAdmin {
+	if user.IsAdmin() {
 		logger.LegacyPrintf("service.admin", "audit: admin user created actor_admin_id=%d target_user_id=%d",
 			input.ActorAdminID, user.ID)
 	}
 	s.assignDefaultSubscriptions(ctx, user.ID)
-	s.assignDefaultPlatformQuotas(ctx, user)
 	return user, nil
 }
 
-func (s *adminServiceImpl) assignDefaultPlatformQuotas(ctx context.Context, user *User) {
-	if user == nil || user.Role != RoleUser || s.settingService == nil || s.userPlatformQuotaRepo == nil {
-		return
-	}
-	quotas, err := s.settingService.GetDefaultPlatformQuotas(ctx)
-	if err != nil {
-		logger.LegacyPrintf("service.admin", "failed to load default platform quotas: user_id=%d err=%v", user.ID, err)
-		return
-	}
-	if err := snapshotUserPlatformQuotaDefaults(ctx, s.userPlatformQuotaRepo, user.ID, quotas); err != nil {
-		logger.LegacyPrintf("service.admin", "failed to snapshot default platform quotas: user_id=%d err=%v (fail-open)", user.ID, err)
-	}
-}
-
 // ensureNotLastAdmin 降级管理员前确认系统中仍存在其他管理员，防止零 admin 锁死。
-// 注：读取与写入之间存在竞态窗口，极端并发下仍可能双双降级；作为后台低频操作
-// 的兜底保护足够，彻底防护需依赖数据库层约束。
+// 此处提供提前错误；最终仓储事务在数据库锁内重新校验角色及数量。
 func (s *adminServiceImpl) ensureNotLastAdmin(ctx context.Context) error {
 	noSubs := false
+	_, superResult, err := s.userRepo.ListWithFilters(ctx,
+		pagination.PaginationParams{Page: 1, PageSize: 1},
+		UserListFilters{Role: RoleSuperAdmin, IncludeSubscriptions: &noSubs},
+	)
+	if err != nil {
+		return err
+	}
+	if superResult != nil && superResult.Total > 0 {
+		return nil
+	}
 	_, result, err := s.userRepo.ListWithFilters(ctx,
 		pagination.PaginationParams{Page: 1, PageSize: 1},
 		UserListFilters{Role: RoleAdmin, IncludeSubscriptions: &noSubs},
@@ -219,13 +223,27 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		}
 	}
 
+	originalCtx := ctx
+	ctx, setupTx, err := s.beginObserverSetup(ctx, id, input)
+	if err != nil {
+		return nil, err
+	}
+	if setupTx != nil {
+		defer func() { _ = setupTx.Rollback() }()
+	}
 	user, err := s.userRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	if setupTx != nil && user.Role == RoleObserver {
+		return nil, infraerrors.Conflict("OBSERVER_SETUP_ALREADY_APPLIED", "Observer setup can only run when changing a non-observer user to observer")
+	}
 
+	if err := s.authorizeUserRoleChange(ctx, input.ActorAdminID, user, input.Role); err != nil {
+		return nil, err
+	}
 	// Protect admin users: cannot disable admin accounts
-	if user.Role == "admin" && input.Status == "disabled" {
+	if user.IsAdmin() && input.Status == "disabled" {
 		return nil, infraerrors.BadRequest("ADMIN_DISABLE_FORBIDDEN", "cannot disable admin user; change the role to user first")
 	}
 
@@ -272,7 +290,12 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		}
 		// 防锁死保护：不允许降级系统中最后一个管理员（自我降级已在 handler 层拦截，
 		// 此处兜底覆盖跨管理员互降导致零 admin 的场景）。
-		if user.Role == RoleAdmin && role == RoleUser {
+		if user.Role == RoleSuperAdmin && role != RoleSuperAdmin {
+			if err := s.ensureNotLastSuperAdmin(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if user.Role == RoleAdmin && role != RoleAdmin {
 			if err := s.ensureNotLastAdmin(ctx); err != nil {
 				return nil, err
 			}
@@ -296,14 +319,64 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		fields.AllowedGroups = true
 	}
 
+	if input.ObserverGroupIDs != nil {
+		if err := s.validateGroupIDsExist(ctx, *input.ObserverGroupIDs); err != nil {
+			return nil, err
+		}
+		user.ObserverGroupIDs = *input.ObserverGroupIDs
+		fields.ObserverGroupIDs = true
+	}
+	if user.Role != RoleObserver && (fields.Role || fields.ObserverGroupIDs) {
+		user.ObserverGroupIDs = []int64{}
+		fields.ObserverGroupIDs = true
+	}
+
 	oldRestrictPublicGroups := user.RestrictPublicGroups
 	if input.RestrictPublicGroups != nil {
 		user.RestrictPublicGroups = *input.RestrictPublicGroups
 		fields.RestrictPublicGroups = true
 	}
+	var dedicatedGroupID int64
+	if setupTx != nil {
+		dedicatedGroupID, err = s.applyObserverSetup(ctx, user, &fields, input.ObserverSetup)
+		if err != nil {
+			return nil, err
+		}
+	}
 
-	if err := s.userRepo.Update(ctx, user, fields); err != nil {
+	if err := s.userRepo.Update(WithUserManagementActor(ctx, input.ActorAdminID), user, fields); err != nil {
 		return nil, err
+	}
+	concurrencyDiff := user.Concurrency - oldConcurrency
+	if setupTx != nil {
+		if input.ObserverSetup.GrantResources {
+			change, err := s.userRepo.AdjustBalance(ctx, user.ID, observerSetupBalanceGrant)
+			if err != nil {
+				return nil, err
+			}
+			user.Balance = change.New
+			if err := s.recordObserverAdjustment(ctx, user.ID, input.ActorAdminID, AdjustmentTypeAdminBalance, observerSetupBalanceGrant); err != nil {
+				return nil, err
+			}
+		}
+		if concurrencyDiff != 0 {
+			if err := s.recordObserverAdjustment(ctx, user.ID, input.ActorAdminID, AdjustmentTypeAdminConcurrency, float64(concurrencyDiff)); err != nil {
+				return nil, err
+			}
+		}
+		if err := setupTx.Commit(); err != nil {
+			return nil, err
+		}
+		ctx = originalCtx
+		logger.LegacyPrintf("service.admin", "audit: observer setup actor_admin_id=%d target_user_id=%d dedicated_group_id=%d revoke_public_groups=%t grant_resources=%t",
+			input.ActorAdminID, user.ID, dedicatedGroupID, input.ObserverSetup.RevokePublicGroups, input.ObserverSetup.GrantResources)
+		if input.ObserverSetup.GrantResources && s.billingCacheService != nil {
+			cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, user.ID); err != nil {
+				logger.LegacyPrintf("service.admin", "invalidate observer balance cache failed: user_id=%d err=%v", user.ID, err)
+			}
+		}
 	}
 
 	// 角色变更属权限敏感操作，落审计日志（含操作者），便于事后追溯。
@@ -327,8 +400,7 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		}
 	}
 
-	concurrencyDiff := user.Concurrency - oldConcurrency
-	if concurrencyDiff != 0 {
+	if concurrencyDiff != 0 && setupTx == nil {
 		code, err := GenerateRedeemCode()
 		if err != nil {
 			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", err)
@@ -377,7 +449,7 @@ func (s *adminServiceImpl) DeleteUser(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if user.Role == "admin" {
+	if user.IsAdmin() {
 		return infraerrors.BadRequest("ADMIN_DELETE_FORBIDDEN", "cannot delete admin user; change the role to user first")
 	}
 
@@ -408,7 +480,7 @@ func (s *adminServiceImpl) DeleteUser(ctx context.Context, id int64) error {
 
 	if s.authCacheInvalidator != nil {
 		for _, key := range apiKeys {
-			if keyValue := strings.TrimSpace(key.Key); keyValue != "" {
+			if keyValue := strings.TrimSpace(key.AuthCacheInvalidationKey()); keyValue != "" {
 				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, keyValue)
 			}
 		}

@@ -289,6 +289,9 @@ type RateLimitCacheInvalidator interface {
 }
 
 type APIKeyService struct {
+	operatingSettings         *SettingService
+	gacha                     *GachaService
+	gachaCleanupCancel        context.CancelFunc
 	apiKeyRepo                APIKeyRepository
 	userRepo                  UserRepository
 	groupRepo                 GroupRepository
@@ -493,6 +496,12 @@ func (s *APIKeyService) canUserBindGroup(ctx context.Context, user *User, group 
 
 // Create 创建API Key
 func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIKeyRequest) (*APIKey, error) {
+	if err := s.CheckOperatingGroup(ctx, userID, req.GroupID); err != nil {
+		return nil, err
+	}
+	if req.CustomKey != nil && IsGachaTrialCredential(strings.TrimSpace(*req.CustomKey)) {
+		return nil, gachaBad("体验 Key 前缀仅供道具系统使用")
+	}
 	if err := validateCreateAPIKeyRequest(req); err != nil {
 		return nil, err
 	}
@@ -594,7 +603,7 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		return nil, fmt.Errorf("create api key: %w", err)
 	}
 
-	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	s.InvalidateAuthCacheByKey(ctx, apiKey.AuthCacheInvalidationKey())
 	s.compileAPIKeyIPRules(apiKey)
 
 	return apiKey, nil
@@ -611,6 +620,9 @@ func (s *APIKeyService) List(ctx context.Context, userID int64, params paginatio
 		return nil, nil, fmt.Errorf("list api keys: %w", err)
 	}
 	s.fillCurrentConcurrency(ctx, keys)
+	if err := s.fillOperatingAccess(ctx, userID, keys); err != nil {
+		return nil, nil, err
+	}
 	return keys, pagination, nil
 }
 
@@ -625,6 +637,9 @@ func (s *APIKeyService) listByCurrentConcurrency(ctx context.Context, userID int
 		return nil, nil, fmt.Errorf("list api keys: %w", err)
 	}
 	s.fillCurrentConcurrency(ctx, keys)
+	if err := s.fillOperatingAccess(ctx, userID, keys); err != nil {
+		return nil, nil, err
+	}
 	sortAPIKeysByCurrentConcurrency(keys, params.NormalizedSortOrder(pagination.SortOrderDesc))
 	return paginateAPIKeys(keys, params), apiKeyPaginationResult(int64(len(keys)), params), nil
 }
@@ -730,6 +745,20 @@ func (s *APIKeyService) GetByID(ctx context.Context, id int64) (*APIKey, error) 
 	s.compileAPIKeyIPRules(apiKey)
 	if apiKey != nil {
 		apiKey.CurrentConcurrency = s.currentConcurrencyForAPIKey(ctx, apiKey.ID)
+		if s.gacha != nil {
+			item, err := s.gacha.TrialItem(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			apiKey.Trial = item
+		}
+	}
+	if apiKey != nil {
+		list := []APIKey{*apiKey}
+		if err := s.fillOperatingAccess(ctx, apiKey.UserID, list); err != nil {
+			return nil, err
+		}
+		apiKey.OperatingAccess = list[0].OperatingAccess
 	}
 	return apiKey, nil
 }
@@ -740,6 +769,9 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 	// invalid byte sequence 拒绝该参数；直接按不存在处理，避免返回 500。
 	if len(key) == 0 || len(key) > MaxAPIKeyCredentialBytes || !utf8.ValidString(key) {
 		return nil, ErrAPIKeyNotFound
+	}
+	if strings.HasPrefix(key, GachaTrialKeyPrefix) {
+		return s.getTrialKey(ctx, key)
 	}
 	cacheKey := s.authCacheKey(key)
 
@@ -793,6 +825,9 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 
 // Update 更新API Key
 func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req UpdateAPIKeyRequest) (*APIKey, error) {
+	if err := s.rejectManagedTrialMutation(ctx, id); err != nil {
+		return nil, err
+	}
 	if err := validateUpdateAPIKeyRequest(req); err != nil {
 		return nil, err
 	}
@@ -834,6 +869,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	}
 
 	if req.GroupID != nil {
+		if err := s.CheckOperatingGroup(ctx, userID, req.GroupID); err != nil {
+			return nil, err
+		}
 		// 验证分组权限
 		user, err := s.userRepo.GetByID(ctx, userID)
 		if err != nil {
@@ -934,7 +972,7 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 
-	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	s.InvalidateAuthCacheByKey(ctx, apiKey.AuthCacheInvalidationKey())
 	s.compileAPIKeyIPRules(apiKey)
 
 	// Invalidate Redis rate limit cache so reset takes effect immediately
@@ -947,6 +985,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 
 // Delete 删除API Key
 func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) error {
+	if err := s.rejectManagedTrialMutation(ctx, id); err != nil {
+		return err
+	}
 	key, ownerID, err := s.apiKeyRepo.GetKeyAndOwnerID(ctx, id)
 	if err != nil {
 		return fmt.Errorf("get api key: %w", err)
@@ -1041,22 +1082,6 @@ func (s *APIKeyService) IncrementUsage(ctx context.Context, keyID int64) error {
 		_ = s.cache.SetDailyUsageExpiry(ctx, cacheKey, 24*time.Hour)
 	}
 	return nil
-}
-
-// BillingGroupInfo contains the display text for the group bound to an API key.
-type BillingGroupInfo struct {
-	Name        string `json:"group_name"`
-	Description string `json:"group_description"`
-}
-
-// GetBillingGroupInfo loads display text only when requested by the billing endpoint.
-func (s *APIKeyService) GetBillingGroupInfo(ctx context.Context, groupID int64, language string) (*BillingGroupInfo, error) {
-	group, err := s.groupRepo.GetByIDLite(ctx, groupID)
-	if err != nil {
-		return nil, err
-	}
-	name, description := group.I18n.Localize(language, group.Name, group.Description)
-	return &BillingGroupInfo{Name: name, Description: description}, nil
 }
 
 // GetAvailableGroups 获取用户有权限绑定的分组列表
@@ -1154,6 +1179,18 @@ func (s *APIKeyService) GetUserGroupRates(ctx context.Context, userID int64) (ma
 	return rates, nil
 }
 
+// GetUserGroupDeniedModels 获取用户在各分组被禁用的模型，返回 map[groupID]models。
+func (s *APIKeyService) GetUserGroupDeniedModels(ctx context.Context, userID int64) (map[int64][]string, error) {
+	if s.userGroupRateRepo == nil {
+		return nil, nil
+	}
+	denied, err := s.userGroupRateRepo.GetDeniedModelsByUserID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get user group denied models: %w", err)
+	}
+	return denied, nil
+}
+
 // CheckAPIKeyQuotaAndExpiry checks if the API key is valid for use (not expired, quota not exhausted)
 // Returns nil if valid, error if invalid
 func (s *APIKeyService) CheckAPIKeyQuotaAndExpiry(apiKey *APIKey) error {
@@ -1213,7 +1250,7 @@ func (s *APIKeyService) UpdateQuotaUsed(ctx context.Context, apiKeyID int64, cos
 			return nil // Don't fail the request
 		}
 		// Invalidate cache so next request sees the new status
-		s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+		s.InvalidateAuthCacheByKey(ctx, apiKey.AuthCacheInvalidationKey())
 	}
 
 	return nil

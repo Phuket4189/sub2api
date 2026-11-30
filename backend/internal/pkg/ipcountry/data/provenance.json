@@ -1,0 +1,31 @@
+{
+  "source": "https://iptoasn.com/",
+  "license": "PDDL-1.0",
+  "license_url": "https://opendatacommons.org/licenses/pddl/1-0/",
+  "retrieved_at": "2026-10-23",
+  "purpose": "UI default language hint only; never identity or service-region eligibility. No request-time remote lookup.",
+  "files": [
+    {
+      "file": "country-v4.tsv.gz",
+      "source_url": "https://iptoasn.com/data/ip2country-v4.tsv.gz",
+      "source_sha256": "6b0ae3bebeee727be0c3853cc6d4aa33bad9c4df7eca2abda3d49b9f94d2f683",
+      "source_last_modified": "Fri, 23 Oct 2026 11:07:32 GMT",
+      "source_bytes": 3179612,
+      "sha256": "f60ead09b5e1d41b508046cf0f970f7214250d1b61f4a37d1e3c491ea31be552",
+      "bytes": 1451453,
+      "rows": 231225,
+      "transformation": "Retained two-letter country rows; merged adjacent same-country intervals; deterministic gzip, no other fields."
+    },
+    {
+      "file": "country-v6.tsv.gz",
+      "source_url": "https://iptoasn.com/data/ip2country-v6.tsv.gz",
+      "source_sha256": "8f4f2110e32b3054e6b0a3f08f0b40632e4619051dfd0d0bf6849f9013cf1fa1",
+      "source_last_modified": "Fri, 23 Oct 2026 15:02:32 GMT",
+      "source_bytes": 1150450,
+      "sha256": "f93856f1f70258a7c347d6e34b9bd9dc8892bf1c82eb5e44760a8a07c53389e3",
+      "bytes": 439082,
+      "rows": 67483,
+      "transformation": "Retained two-letter country rows; merged adjacent same-country intervals; deterministic gzip, no other fields."
+    }
+  ]
+}

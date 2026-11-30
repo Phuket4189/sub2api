@@ -48,6 +48,7 @@ type AdminComplianceAcknowledgement struct {
 }
 
 type AdminComplianceStatus struct {
+	LocalPreview    bool                            `json:"local_preview,omitempty"`
 	Required        bool                            `json:"required"`
 	Version         string                          `json:"version"`
 	DocumentPathZH  string                          `json:"document_path_zh"`
@@ -100,6 +101,11 @@ func (s *SettingService) GetAdminComplianceStatus(ctx context.Context, adminUser
 		AckPhraseZH:    AdminComplianceAckPhraseZH,
 		AckPhraseEN:    AdminComplianceAckPhraseEN,
 	}
+	if s.localPreviewEnabled() {
+		status.Required = false
+		status.LocalPreview = true
+		return status, nil
+	}
 	if s == nil || s.settingRepo == nil {
 		return status, nil
 	}
@@ -132,6 +138,9 @@ func (s *SettingService) IsAdminComplianceAcknowledged(ctx context.Context, admi
 }
 
 func (s *SettingService) AcceptAdminCompliance(ctx context.Context, input AdminComplianceAcceptInput) (*AdminComplianceStatus, error) {
+	if s.localPreviewEnabled() {
+		return nil, infraerrors.BadRequest("LOCAL_PREVIEW_NO_ACK", "Local preview does not record legal acknowledgement")
+	}
 	if s == nil || s.settingRepo == nil {
 		return nil, infraerrors.InternalServer("SETTING_SERVICE_UNAVAILABLE", "setting service is unavailable")
 	}

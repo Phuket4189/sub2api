@@ -63,7 +63,9 @@ func (s *OpenAIGatewayService) ListPluginAccounts(ctx context.Context, scope Plu
 			if reqAccountType != "" && reqAccountType != account.Type {
 				continue
 			}
-			infos = append(infos, accountToPluginInfo(&account))
+			info := accountToPluginInfo(&account)
+			info.Schedulable = info.Schedulable && !s.isOpenAIAccountRuntimeBlocked(&account)
+			infos = append(infos, info)
 		}
 	}
 	return infos, nil
@@ -143,11 +145,23 @@ func (s *OpenAIGatewayService) ResolvePluginOutboundIdentity(ctx context.Context
 	if account.Type != AccountTypeOAuth || !account.IsOpenAIOAuthLike() {
 		return nil, nil
 	}
+	if !s.isPluginOutboundAccountAvailable(account) {
+		return nil, nil
+	}
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(token) == "" {
+		return nil, nil
+	}
+	// Token refresh may wait on the upstream. Re-read availability before giving
+	// credentials to the plugin so a pause during that wait is respected too.
+	account, err = s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if !s.isPluginOutboundAccountAvailable(account) || !scope.Contains(account.Platform, account.Type) {
 		return nil, nil
 	}
 	headers := http.Header{}
@@ -164,4 +178,14 @@ func (s *OpenAIGatewayService) ResolvePluginOutboundIdentity(ctx context.Context
 		Token:       token,
 		Headers:     headers,
 	}, nil
+}
+
+// Directory access is account-scoped: temporary request concurrency/RPM and
+// model-specific cooldowns must not remove the whole account from the catalog.
+// Keep the account runtime block even before its persisted cooldown arrives;
+// the request-scoped helper intentionally clears such local-only blocks.
+func (s *OpenAIGatewayService) isPluginOutboundAccountAvailable(account *Account) bool {
+	return account != nil && account.Type == AccountTypeOAuth &&
+		account.IsOpenAIOAuthLike() && !account.IsShadow() &&
+		account.IsSchedulable() && !s.isOpenAIAccountRuntimeBlocked(account)
 }

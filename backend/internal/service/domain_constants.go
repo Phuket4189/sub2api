@@ -18,8 +18,10 @@ const (
 
 // Role constants
 const (
-	RoleAdmin = domain.RoleAdmin
-	RoleUser  = domain.RoleUser
+	RoleAdmin      = domain.RoleAdmin
+	RoleSuperAdmin = domain.RoleSuperAdmin
+	RoleUser       = domain.RoleUser
+	RoleObserver   = domain.RoleObserver
 )
 
 // Affiliate rebate settings
@@ -494,6 +496,7 @@ const (
 	// ChannelMonitorModeV1/V2 are the only accepted mode values.
 	ChannelMonitorModeV1 = "v1"
 	ChannelMonitorModeV2 = "v2"
+	ChannelMonitorModeV3 = "v3"
 
 	// SettingKeyChannelMonitorDefaultIntervalSeconds controls the default interval (seconds)
 	// pre-filled when creating a new channel monitor from the admin UI. Range: [15, 3600].
@@ -533,6 +536,17 @@ const (
 	// user-facing aggregate view. When false: user endpoint returns an empty list and the
 	// sidebar entry is hidden. Defaults to false (opt-in feature).
 	SettingKeyAvailableChannelsEnabled = "available_channels_enabled"
+
+	// SettingKeyPelicanShowcaseEnabled is a DB-backed soft switch for the user-facing
+	// Pelican gallery (scheduled Pelican HTML results of selected groups). When false the
+	// user endpoints return an empty gallery, the sidebar entry is hidden and no new
+	// snapshots are copied; cleanup keeps running. Defaults to false (opt-in feature).
+	SettingKeyPelicanShowcaseEnabled = "pelican_showcase_enabled"
+
+	// SettingKeyLeaderboardEnabled is a DB-backed soft switch for the user-facing
+	// leaderboard + season level page. When false the user endpoints return
+	// enabled=false with no data and the sidebar entry is hidden. Defaults to false.
+	SettingKeyLeaderboardEnabled = "leaderboard_enabled"
 
 	// SettingKeySubscriptionEnabled is a DB-backed soft switch for the user-facing
 	// subscription surface: sidebar entries, purchase-page subscription tab, header
@@ -763,3 +777,8 @@ const AdminAPIKeyPrefix = "admin-"
 // SettingKeyAllowUserViewErrorRequests controls whether end users can view
 // their own failed requests on the usage page. Default false (opt-in).
 const SettingKeyAllowUserViewErrorRequests = "allow_user_view_error_requests"
+
+// SettingKeyUsageShowLongContextBadge controls whether the long-context
+// billing "x2" badge is shown next to the cost in usage tables. Default
+// true (opt-out).
+const SettingKeyUsageShowLongContextBadge = "usage_show_long_context_badge"

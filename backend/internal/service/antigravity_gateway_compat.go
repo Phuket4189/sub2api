@@ -208,7 +208,7 @@ func preserveChatCompletionTokenLimit(request *apicompat.ChatCompletionsRequest,
 	}
 }
 
-func (s *AntigravityGatewayService) forwardAntigravityCompat(
+func (s *AntigravityGatewayService) forwardCompatGroupFallbackInner(
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
@@ -239,6 +239,9 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 		sessionHash:     "",
 	})
 	if err != nil {
+		if failover := groupFallbackError(ctx, err); failover != nil {
+			return nil, failover
+		}
 		return nil, s.handleAntigravityCompatTransportError(c, err)
 	}
 
@@ -322,11 +325,7 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 			return nil, err
 		}
 		body = ensureGeminiFunctionCallThoughtSignatures(body)
-		includeThoughts := claudeRequest != nil && claudeRequest.Stream
-		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
-			includeThoughts = false
-		}
-		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, includeThoughts)
+		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, claudeRequest != nil && claudeRequest.Stream)
 		body, err = injectIdentityPatchToGeminiRequest(body)
 		if err != nil {
 			return nil, err
@@ -503,9 +502,8 @@ func (s *AntigravityGatewayService) handleAntigravityCompatHTTPError(
 	resp *http.Response,
 ) error {
 	body := s.readUpstreamErrorBody(resp)
-	s.handleUpstreamErrorAfterRetryLoop(
+	s.handleUpstreamError(
 		ctx,
-		c,
 		call.prefix,
 		account,
 		resp.StatusCode,

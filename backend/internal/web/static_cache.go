@@ -12,6 +12,25 @@ import (
 // immutable caching without relying on a reverse proxy to classify paths.
 const staticAssetsCacheControl = "public, max-age=31536000, immutable"
 
+// Missing static resources must not be rewritten to the SPA entry document.
+// In particular, an old content-hashed chunk may remain referenced by an open
+// browser tab after deployment. Returning HTML with 200 hides that cache miss.
+func isEmbeddedStaticResourcePath(cleanPath string) bool {
+	cleanPath = strings.TrimPrefix(cleanPath, "/")
+	if cleanPath == "assets" || strings.HasPrefix(cleanPath, "assets/") {
+		return true
+	}
+	switch strings.ToLower(path.Ext(cleanPath)) {
+	case ".js", ".mjs", ".cjs", ".css", ".map", ".wasm",
+		".woff", ".woff2", ".ttf", ".otf", ".eot",
+		".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico",
+		".webmanifest":
+		return true
+	default:
+		return false
+	}
+}
+
 // isFingerprintedEmbeddedAssetPath reports whether a cleaned URL path refers to
 // a Vite asset whose filename contains the default eight-character build hash.
 func isFingerprintedEmbeddedAssetPath(cleanPath string) bool {

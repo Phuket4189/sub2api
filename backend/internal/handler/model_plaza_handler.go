@@ -65,6 +65,8 @@ type modelPlazaTimePricing struct {
 
 // modelPlazaModel 广场模型条目：实收口径展示定价（白名单形态）+ 官方参考价。
 type modelPlazaModel struct {
+	VideoPrices     map[string]float64         `json:"video_prices,omitempty"`
+	OperatingAccess *service.OperatingAccess   `json:"operating_access,omitempty"`
 	Name            string                     `json:"name"`
 	Platform        string                     `json:"platform"`
 	Pricing         *userSupportedModelPricing `json:"pricing"`
@@ -77,18 +79,21 @@ type modelPlazaModel struct {
 
 // modelPlazaGroup 广场分组条目（白名单字段）。
 type modelPlazaGroup struct {
-	ID                 int64    `json:"id"`
-	Name               string   `json:"name"`
-	Description        string   `json:"description"`
-	Platform           string   `json:"platform"`
-	SubscriptionType   string   `json:"subscription_type"`
-	RateMultiplier     float64  `json:"rate_multiplier"`
-	UserRateMultiplier *float64 `json:"user_rate_multiplier,omitempty"`
-	PeakRateEnabled    bool     `json:"peak_rate_enabled"`
-	PeakStart          string   `json:"peak_start"`
-	PeakEnd            string   `json:"peak_end"`
-	PeakRateMultiplier float64  `json:"peak_rate_multiplier"`
-	IsExclusive        bool     `json:"is_exclusive"`
+	StandardRateMultiplier float64                  `json:"standard_rate_multiplier"`
+	PricingOffer           *service.GroupPriceOffer `json:"pricing_offer,omitempty"`
+	OperatingAccess        *service.OperatingAccess `json:"operating_access,omitempty"`
+	ID                     int64                    `json:"id"`
+	Name                   string                   `json:"name"`
+	Description            string                   `json:"description"`
+	Platform               string                   `json:"platform"`
+	SubscriptionType       string                   `json:"subscription_type"`
+	RateMultiplier         float64                  `json:"rate_multiplier"`
+	UserRateMultiplier     *float64                 `json:"user_rate_multiplier,omitempty"`
+	PeakRateEnabled        bool                     `json:"peak_rate_enabled"`
+	PeakStart              string                   `json:"peak_start"`
+	PeakEnd                string                   `json:"peak_end"`
+	PeakRateMultiplier     float64                  `json:"peak_rate_multiplier"`
+	IsExclusive            bool                     `json:"is_exclusive"`
 	// 生图独立倍率：为 true 时图片计费模型的实付倍率取 ImageRateMultiplier，
 	// 不取分组/用户专属倍率。
 	ImageRateIndependent bool    `json:"image_rate_independent"`
@@ -135,6 +140,7 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 	var allowedGroups map[int64]struct{}
 	var restrictPublicGroups bool
 	var userRates map[int64]float64
+	var deniedModels map[int64][]string
 	if authed {
 		allowedGroups, restrictPublicGroups, err = h.apiKeyService.GetUserGroupVisibility(c.Request.Context(), subject.UserID)
 		if err != nil {
@@ -148,6 +154,12 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 			slog.Warn("model_plaza_user_rates_failed", "error", err, "user_id", subject.UserID)
 			userRates = nil
 		}
+		deniedModels, err = h.apiKeyService.GetUserGroupDeniedModels(c.Request.Context(), subject.UserID)
+		if err != nil {
+			// 广场只做展示，真正的准入在网关；拿不到时照常展示，不影响请求时的拒绝。
+			slog.Warn("model_plaza_user_denied_models_failed", "error", err, "user_id", subject.UserID)
+			deniedModels = nil
+		}
 	}
 
 	visible := filterPlazaVisibleGroups(groups, allowedGroups, restrictPublicGroups)
@@ -155,7 +167,26 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 	// 广场可匿名访问，分组文案随请求语言变化，提示中间缓存按语言区分。
 	// 追加而非覆盖：CORS 中间件已为具体来源写入 Vary: Origin。
 	c.Writer.Header().Add("Vary", "Accept-Language")
-	out := toLocalizedModelPlazaGroups(visible, userRates, c.GetHeader("Accept-Language"))
+	out := toLocalizedModelPlazaGroups(visible, userRates, c.GetHeader("Accept-Language"), deniedModels)
+	policy, policyErr := h.settingService.GetOperatingPolicy(c.Request.Context())
+	if policyErr != nil {
+		response.Error(c, 503, "运营策略读取失败")
+		return
+	}
+	region, policyErr := h.settingService.OperatingRegion(c.Request.Context(), policy, subject.UserID)
+	if policyErr != nil {
+		response.Error(c, 503, "区域设置读取失败")
+		return
+	}
+	for i := range out {
+		access := policy.GroupAccess(region, out[i].ID)
+		out[i].OperatingAccess = &access
+		for mi := range out[i].Models {
+			ma := policy.ModelAccess(region, out[i].ID, out[i].Models[mi].Name)
+			out[i].Models[mi].OperatingAccess = &ma
+		}
+	}
+
 	response.Success(c, modelPlazaResponse{
 		Description: rt.Description,
 		Groups:      out,
@@ -187,10 +218,14 @@ func filterPlazaVisibleGroups(
 }
 
 // toLocalizedModelPlazaGroups 转换可见分组，并把名称与描述换成请求首选语言的版本。
-func toLocalizedModelPlazaGroups(visible []service.PlazaGroup, userRates map[int64]float64, acceptLanguage string) []modelPlazaGroup {
+func toLocalizedModelPlazaGroups(visible []service.PlazaGroup, userRates map[int64]float64, acceptLanguage string, deniedLists ...map[int64][]string) []modelPlazaGroup {
+	deniedModels := map[int64][]string{}
+	if len(deniedLists) > 0 {
+		deniedModels = deniedLists[0]
+	}
 	out := make([]modelPlazaGroup, 0, len(visible))
 	for i := range visible {
-		group := toModelPlazaGroupDTO(&visible[i], userRates)
+		group := toModelPlazaGroupDTO(&visible[i], userRates, deniedModels[visible[i].ID])
 		group.Name, group.Description = visible[i].I18n.Localize(acceptLanguage, group.Name, group.Description)
 		out = append(out, group)
 	}
@@ -198,12 +233,20 @@ func toLocalizedModelPlazaGroups(visible []service.PlazaGroup, userRates map[int
 }
 
 // toModelPlazaGroupDTO 将 service 层广场分组映射为白名单 DTO,并合并用户专属倍率。
-func toModelPlazaGroupDTO(g *service.PlazaGroup, userRates map[int64]float64) modelPlazaGroup {
+func toModelPlazaGroupDTO(g *service.PlazaGroup, userRates map[int64]float64, deniedLists ...[]string) modelPlazaGroup {
+	var deniedModels []string
+	if len(deniedLists) > 0 {
+		deniedModels = deniedLists[0]
+	}
 	models := make([]modelPlazaModel, 0, len(g.Models))
 	for i := range g.Models {
 		m := &g.Models[i]
+		if service.UserGroupDeniesModel(deniedModels, m.Name) {
+			continue
+		}
 		models = append(models, modelPlazaModel{
 			Name:             m.Name,
+			VideoPrices:      m.VideoPrices,
 			Platform:         m.Platform,
 			Pricing:          toUserPricing(m.Pricing),
 			OfficialPricing:  toModelPlazaOfficialPricing(m.OfficialPricing),
@@ -218,6 +261,8 @@ func toModelPlazaGroupDTO(g *service.PlazaGroup, userRates map[int64]float64) mo
 		Platform:                  g.Platform,
 		SubscriptionType:          g.SubscriptionType,
 		RateMultiplier:            g.RateMultiplier,
+		StandardRateMultiplier:    g.StandardRateMultiplier,
+		PricingOffer:              g.PricingOffer,
 		PeakRateEnabled:           g.PeakRateEnabled,
 		PeakStart:                 g.PeakStart,
 		PeakEnd:                   g.PeakEnd,

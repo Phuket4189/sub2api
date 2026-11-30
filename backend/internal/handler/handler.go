@@ -7,10 +7,20 @@ import (
 
 // AdminHandlers contains all admin-related HTTP handlers
 type AdminHandlers struct {
+	NativeTools            *admin.NativeToolsHandler
+	Invoice                *admin.InvoiceHandler
+	UserRequestTestForward *admin.UserRequestTestForwardHandler
+	RequestCapture         *admin.RequestCaptureHandler
+	AccountOps             *admin.AccountOpsHandler
+	AccountTokenGuard      *admin.AccountTokenGuardHandler
 	Dashboard              *admin.DashboardHandler
 	User                   *admin.UserHandler
+	UserCleanup            *admin.UserCleanupHandler
+	Tools                  *admin.AdminToolsHandler
+	IntelligentTest        *admin.IntelligentTestHandler
 	Group                  *admin.GroupHandler
 	Account                *admin.AccountHandler
+	AccountTraffic         *admin.AccountTrafficHandler
 	Announcement           *admin.AnnouncementHandler
 	DataManagement         *admin.DataManagementHandler
 	Backup                 *admin.BackupHandler
@@ -38,6 +48,13 @@ type AdminHandlers struct {
 	ChannelMonitor         *admin.ChannelMonitorHandler
 	ChannelMonitorTemplate *admin.ChannelMonitorRequestTemplateHandler
 	ContentModeration      *admin.ContentModerationHandler
+	SecurityPolicy         *admin.SecurityPolicyHandler
+	GlobalPricing          *admin.GlobalPricingHandler
+	PoolQuotaAlert         *admin.PoolQuotaAlertHandler
+	UserBalanceStats       *admin.UserBalanceStatsHandler
+	Ticket                 *admin.TicketHandler
+	BillingExport          *admin.BillingExportHandler
+	AntiDegrade            *admin.AntiDegradeHandler
 	PromptAudit            *securityaudit.PromptAdminHandler
 	Payment                *admin.PaymentHandler
 	Affiliate              *admin.AffiliateHandler
@@ -47,28 +64,34 @@ type AdminHandlers struct {
 
 // Handlers contains all HTTP handlers
 type Handlers struct {
-	Auth             *AuthHandler
-	User             *UserHandler
-	MCPOAuth         *MCPOAuthHandler
-	APIKey           *APIKeyHandler
-	Usage            *UsageHandler
-	Redeem           *RedeemHandler
-	Subscription     *SubscriptionHandler
-	Announcement     *AnnouncementHandler
-	ChannelMonitor   *ChannelMonitorUserHandler
-	ChannelMonitorV2 *ChannelMonitorV2Handler
-	Admin            *AdminHandlers
-	Gateway          *GatewayHandler
-	OpenAIGateway    *OpenAIGatewayHandler
-	Setting          *SettingHandler
-	Totp             *TotpHandler
-	Passkey          *PasskeyHandler
-	Payment          *PaymentHandler
-	PaymentWebhook   *PaymentWebhookHandler
-	AvailableChannel *AvailableChannelHandler
-	ModelPlaza       *ModelPlazaHandler
-	AsyncImage       *AsyncImageHandler
-	BatchImage       *BatchImageHandler
+	GroupPriceOffers  *GroupPriceOfferHandler
+	Gacha             *GachaHandler
+	Auth              *AuthHandler
+	User              *UserHandler
+	APIKey            *APIKeyHandler
+	Usage             *UsageHandler
+	Redeem            *RedeemHandler
+	Subscription      *SubscriptionHandler
+	Announcement      *AnnouncementHandler
+	ChannelMonitor    *ChannelMonitorUserHandler
+	ChannelMonitorV2  *ChannelMonitorV2Handler
+	ChannelMonitorV3  *ChannelMonitorV3Handler
+	Admin             *AdminHandlers
+	Gateway           *GatewayHandler
+	OpenAIGateway     *OpenAIGatewayHandler
+	Setting           *SettingHandler
+	Totp              *TotpHandler
+	Passkey           *PasskeyHandler
+	Payment           *PaymentHandler
+	PaymentWebhook    *PaymentWebhookHandler
+	AvailableChannel  *AvailableChannelHandler
+	ModelPlaza        *ModelPlazaHandler
+	AsyncImage        *AsyncImageHandler
+	BatchImage        *BatchImageHandler
+	AccountCapability *AccountCapabilityHandler
+	PelicanShowcase   *PelicanShowcaseHandler
+	Leaderboard       *LeaderboardHandler
+	MCPOAuth          *MCPOAuthHandler
 }
 
 // BuildInfo contains build-time information

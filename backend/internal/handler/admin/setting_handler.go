@@ -390,6 +390,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		GrokDefaultBaseURLMode:         settings.GrokDefaultBaseURLMode,
 
 		AvailableChannelsEnabled: settings.AvailableChannelsEnabled,
+		PelicanShowcaseEnabled:   settings.PelicanShowcaseEnabled,
+		PelicanShowcase:          settings.PelicanShowcase,
+		LeaderboardEnabled:       settings.LeaderboardEnabled,
 		SubscriptionEnabled:      settings.SubscriptionEnabled,
 
 		ModelPlazaEnabled:       settings.ModelPlazaEnabled,
@@ -401,6 +404,22 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 
 		AccountSchedulingThresholds: settings.AccountSchedulingThresholds,
 		AllowUserViewErrorRequests:  settings.AllowUserViewErrorRequests,
+		UsageShowLongContextBadge:   settings.UsageShowLongContextBadge,
+		RequestCaptureEnabled:       settings.RequestCaptureEnabled,
+		RequestCaptureQuotaMiB:      settings.RequestCaptureQuotaMiB,
+		RequestCaptureRetentionDays: settings.RequestCaptureRetentionDays,
+		ExcelBPSImageMode:           settings.ExcelBPSImageMode,
+		ExcelBPSImageRelayEnabled:   settings.ExcelBPSImageRelayEnabled,
+		ExcelBPSImageBaseURL:        settings.ExcelBPSImageBaseURL,
+		ExcelBPSImageBodyLimitMiB:   settings.ExcelBPSImageBodyLimitMiB,
+		ExcelBPSImageBudgetMiB:      settings.ExcelBPSImageBudgetMiB,
+		ExcelBPSImageMaxRequests:    settings.ExcelBPSImageMaxRequests,
+		ExcelBPSImageMaxImageMiB:    settings.ExcelBPSImageMaxImageMiB,
+		ExcelBPSImageMaxImages:      settings.ExcelBPSImageMaxImages,
+		ExcelBPSImageMaxTotalMiB:    settings.ExcelBPSImageMaxTotalMiB,
+		ExcelBPSImageStorageMiB:     settings.ExcelBPSImageStorageMiB,
+		ExcelBPSImageStorageEntries: settings.ExcelBPSImageStorageEntries,
+		ExcelBPSImageTTLMinutes:     settings.ExcelBPSImageTTLMinutes,
 	}
 
 	// OpenAI fast policy (stored under a dedicated setting key)

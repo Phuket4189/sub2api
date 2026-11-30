@@ -213,6 +213,13 @@ type SystemSettings struct {
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
+	// Pelican showcase (user-facing gallery of scheduled Pelican HTML results)
+	PelicanShowcaseEnabled bool                  `json:"pelican_showcase_enabled"`
+	PelicanShowcase        PelicanShowcaseConfig `json:"pelican_showcase_config"`
+
+	// Leaderboard + season levels (user-facing)
+	LeaderboardEnabled bool `json:"leaderboard_enabled"`
+
 	// Subscription feature switch: gates the whole user-facing subscription surface
 	// (sidebar entries, purchase-page subscription tab, header progress badge,
 	// usage billing-type filter, /subscriptions route). Pairs with PaymentBalanceDisabled
@@ -318,7 +325,24 @@ type SystemSettings struct {
 	AccountSchedulingThresholds map[string]int `json:"account_scheduling_thresholds"`
 
 	// 允许终端用户在用量页查看自己的失败请求
-	AllowUserViewErrorRequests bool
+	AllowUserViewErrorRequests  bool
+	RequestCaptureEnabled       bool
+	RequestCaptureQuotaMiB      int64
+	RequestCaptureRetentionDays int
+	// 使用详情中长上下文计费 x2 徽标的展示开关（默认开启）
+	ExcelBPSImageMode           string
+	UsageShowLongContextBadge   bool
+	ExcelBPSImageRelayEnabled   bool
+	ExcelBPSImageBaseURL        string
+	ExcelBPSImageBodyLimitMiB   int
+	ExcelBPSImageBudgetMiB      int
+	ExcelBPSImageMaxRequests    int
+	ExcelBPSImageMaxImageMiB    int
+	ExcelBPSImageMaxImages      int
+	ExcelBPSImageMaxTotalMiB    int
+	ExcelBPSImageStorageMiB     int
+	ExcelBPSImageStorageEntries int
+	ExcelBPSImageTTLMinutes     int
 }
 
 type DefaultSubscriptionSetting struct {
@@ -405,6 +429,12 @@ type PublicSettings struct {
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
+	// Pelican showcase feature (user-facing gallery; limits stay admin-only)
+	PelicanShowcaseEnabled bool `json:"pelican_showcase_enabled"`
+
+	// Leaderboard + season levels feature
+	LeaderboardEnabled bool `json:"leaderboard_enabled"`
+
 	// Subscription feature switch (see SystemSettings.SubscriptionEnabled)
 	SubscriptionEnabled bool `json:"subscription_enabled"`
 
@@ -421,6 +451,9 @@ type PublicSettings struct {
 
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
+
+	// 使用详情中长上下文计费 x2 徽标的展示开关（默认开启）
+	UsageShowLongContextBadge bool `json:"usage_show_long_context_badge"`
 }
 
 type LoginAgreementDocument struct {

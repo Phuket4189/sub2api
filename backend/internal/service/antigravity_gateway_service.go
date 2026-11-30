@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -402,6 +401,12 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 	if err != nil {
 		return nil, fmt.Errorf("构建请求失败: %w", err)
 	}
+	if intelligentPrompt(ctx) != "" {
+		requestBody, err = intelligentAntigravityBody(ctx, requestBody)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// 代理 URL
 	proxyURL := ""
@@ -426,8 +431,17 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 		requestedModel: modelID,
 		handleError:    testConnectionHandleError,
 	}
-
-	result, err := s.antigravityRetryLoop(p)
+	var result *antigravityRetryLoopResult
+	if run := intelligentContext(ctx); run != nil {
+		// Capability observations make one request. The production retry loop
+		// may apply account error policies, change cache scheduling and enable
+		// credit fallback; those side effects do not belong to a test result.
+		var resp *http.Response
+		resp, err = s.runIntelligentAntigravity(ctx, account, accessToken, requestBody)
+		result = &antigravityRetryLoopResult{resp: resp}
+	} else {
+		result, err = s.antigravityRetryLoop(p)
+	}
 	if err != nil {
 		// AccountSwitchError → 测试时不切换账号，返回友好提示
 		var switchErr *AntigravityAccountSwitchError
@@ -451,6 +465,7 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 		return nil, fmt.Errorf("API 返回 %d: %s", result.resp.StatusCode, string(respBody))
 	}
 
+	recordPelicanTestSSE(ctx, "gemini", mappedModel, respBody)
 	text, images := extractContentFromSSEResponse(respBody)
 	return &TestConnectionResult{Text: text, Images: images, MappedModel: mappedModel}, nil
 }
@@ -552,9 +567,6 @@ func (s *AntigravityGatewayService) buildClaudeTestRequest(projectID, mappedMode
 
 func (s *AntigravityGatewayService) getClaudeTransformOptions(ctx context.Context) antigravity.TransformOptions {
 	opts := antigravity.DefaultTransformOptions()
-	if group, ok := ctx.Value(ctxkey.Group).(*Group); ok && group != nil {
-		opts.EnableMCPXML = group.MCPXMLInject
-	}
 	if s.settingService == nil {
 		return opts
 	}

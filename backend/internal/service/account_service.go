@@ -83,6 +83,8 @@ type AccountRepository interface {
 	SetSchedulable(ctx context.Context, id int64, schedulable bool) error
 	AutoPauseExpiredAccounts(ctx context.Context, now time.Time) (int64, error)
 	BindGroups(ctx context.Context, accountID int64, groupIDs []int64) error
+	// SetGroupAllowedModels 覆盖账号在各已绑定分组内的模型限制，未列出的分组恢复为不限制。
+	SetGroupAllowedModels(ctx context.Context, accountID int64, allowed map[int64][]string) error
 
 	ListSchedulable(ctx context.Context) ([]Account, error)
 	ListSchedulableByGroupID(ctx context.Context, groupID int64) ([]Account, error)
@@ -130,22 +132,35 @@ type AccountRepository interface {
 	ListShadowsByParent(ctx context.Context, parentID int64) ([]*Account, error)
 }
 
+// AccountExcelBPSRepository disables only BPS, provided the account credentials
+// and both opt-in switches still match at the time of the write.
+type AccountExcelBPSRepository interface {
+	DisableExcelBPSOn403(ctx context.Context, account *Account) (bool, error)
+}
+
+// AccountExcelBPSGroupRepository applies an opted-in group action atomically
+// after rechecking the account identity, policy and current memberships.
+type AccountExcelBPSGroupRepository interface {
+	MoveExcelBPSOn403(ctx context.Context, account *Account) (bool, error)
+}
+
 type AccountDuplicateRepository interface {
 	// CreateWithAccountGroups atomically persists an account, its exact group priorities,
 	// and the scheduler outbox event for the new routing snapshot.
 	CreateWithAccountGroups(ctx context.Context, account *Account, groups []AccountGroup) error
 }
 
-// AccountBillingSettingsUpdate carries explicit edits to fields shared with the billing probe.
-// Omitted fields retain the values in the locked row.
-type AccountBillingSettingsUpdate struct {
-	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
-	RateMultiplier                                  *float64
-	SetName, SetNotes                               bool
-}
-
+// AccountBillingSettingsRepository applies an admin edit without overwriting a
+// rate_multiplier that a successful upstream probe synchronized after the edit
+// form was loaded. A nil rateMultiplier means the request did not edit it.
 type AccountBillingSettingsRepository interface {
-	UpdateWithAccountBillingSettings(context.Context, *Account, AccountBillingSettingsUpdate) error
+	UpdateWithAccountBillingSettings(
+		ctx context.Context,
+		account *Account,
+		probeEnabled *bool,
+		rateSyncEnabled *bool,
+		rateMultiplier *float64,
+	) error
 }
 
 // AdminAccountRepository makes the account-duplication write capability an explicit
@@ -159,17 +174,18 @@ type AdminAccountRepository interface {
 // AccountBulkUpdate describes the fields that can be updated in a bulk operation.
 // Nil pointers mean "do not change".
 type AccountBulkUpdate struct {
-	Name           *string
-	ProxyID        *int64
-	Concurrency    *int
-	Priority       *int
-	RateMultiplier *float64
-	LoadFactor     *int
-	Status         *string
-	Schedulable    *bool
-	Credentials    map[string]any
-	Extra          map[string]any
-	ProbeEnabled   *bool
+	Name                *string
+	ProxyID             *int64
+	Concurrency         *int
+	Priority            *int
+	RateMultiplier      *float64
+	GroupRateMultiplier *float64
+	LoadFactor          *int
+	Status              *string
+	Schedulable         *bool
+	Credentials         map[string]any
+	Extra               map[string]any
+	ProbeEnabled        *bool
 	// EnsureCodexFingerprintSeed asks the repository to atomically preserve an
 	// existing valid Codex fingerprint seed or create one for eligible rows.
 	EnsureCodexFingerprintSeed bool
@@ -249,6 +265,11 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 		Priority:    req.Priority,
 		Status:      StatusActive,
 		ExpiresAt:   req.ExpiresAt,
+	}
+	// Random proxy mode owns proxy selection at request time; never persist a
+	// simultaneously supplied fixed proxy association.
+	if account.IsRandomProxy() {
+		account.ProxyID = nil
 	}
 	if req.AutoPauseOnExpired != nil {
 		account.AutoPauseOnExpired = *req.AutoPauseOnExpired
@@ -346,13 +367,27 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		delete(extra, OllamaCloudUsageSessionExtraKey)
 		delete(extra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(extra, OllamaCloudUsageSnapshotExtraKey)
-		account.Extra = prepareCodexFingerprintExtraForUpdate(account, extra)
+		account.Extra = prepareCodexFingerprintExtraForUpdate(account, NormalizeProxyModeExtra(extra))
 	} else {
-		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
+		account.Extra = prepareCodexFingerprintExtraForUpdate(account, NormalizeProxyModeExtra(account.Extra))
 	}
 
 	if req.ProxyID != nil {
-		account.ProxyID = req.ProxyID
+		// A zero proxy ID means clear the fixed association. Random mode is
+		// retained only when this request explicitly carried proxy_mode=random;
+		// otherwise changing the proxy also disables random selection.
+		randomProxyRequested := req.Extra != nil && account.IsRandomProxy()
+		if *req.ProxyID <= 0 {
+			account.ProxyID = nil
+			if !randomProxyRequested && account.Extra != nil {
+				delete(account.Extra, ProxyModeExtraKey)
+			}
+		} else {
+			account.ProxyID = req.ProxyID
+			if account.Extra != nil {
+				delete(account.Extra, ProxyModeExtraKey)
+			}
+		}
 	}
 
 	if req.Concurrency != nil {

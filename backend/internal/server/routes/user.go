@@ -8,6 +8,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// NativeRouteDependencies keeps the private platform gateways and hierarchy
+// services available when official routes are mounted in an internal MCP router.
+// Tests/limited routers may omit them; the production router always supplies all.
+type NativeRouteDependencies struct {
+	Engine            *gin.Engine
+	APIKeyService     *service.APIKeyService
+	CompositeResolver *service.CompositeRouteResolver
+	UserService       *service.UserService
+}
+
 // RegisterUserRoutes 注册用户相关路由（需要认证）
 func RegisterUserRoutes(
 	v1 *gin.RouterGroup,
@@ -16,7 +26,17 @@ func RegisterUserRoutes(
 	auditLog middleware.AuditLogMiddleware,
 	settingService *service.SettingService,
 	panelRateLimiter *middleware.PanelRateLimiter,
+	native ...NativeRouteDependencies,
 ) {
+	var dependencies NativeRouteDependencies
+	if len(native) > 0 {
+		dependencies = native[0]
+	}
+	engine, apiKeyService, compositeResolver := dependencies.Engine, dependencies.APIKeyService, dependencies.CompositeResolver
+	if apiKeyService != nil {
+		apiKeyService.ConfigureOperatingPolicy(settingService)
+	}
+	registerOperatingPolicyPublic(v1, settingService)
 	authenticated := v1.Group("")
 	authenticated.Use(gin.HandlerFunc(jwtAuth))
 	authenticated.Use(middleware.BackendModeUserGuard(settingService))
@@ -24,6 +44,21 @@ func RegisterUserRoutes(
 	authenticated.Use(panelRateLimiter.Global())
 	// 用户管理面变更类操作入审计（含 TOTP 启用/禁用、step-up 验证、密码修改等安全事件）
 	authenticated.Use(gin.HandlerFunc(auditLog))
+	authenticated.Use(middleware.UserAgreementGuard(settingService))
+	registerUserAgreementRoutes(authenticated, settingService)
+	registerAccountCapabilityRoutes(authenticated, h)
+	handler.RegisterVideoStudioRoutes(authenticated, h, engine)
+	registerOperatingPolicyUser(authenticated, apiKeyService, settingService)
+	if h.Gacha != nil {
+		g := authenticated.Group("/gacha")
+		g.GET("", h.Gacha.State)
+		g.GET("/history", h.Gacha.History)
+		g.POST("/draw", h.Gacha.Draw)
+		g.GET("/inventory", h.Gacha.Inventory)
+		g.POST("/inventory/merge", h.Gacha.MergeInventory)
+		g.POST("/inventory/:id/activate", h.Gacha.ActivateInventory)
+		g.POST("/inventory/:id/extend", h.Gacha.ExtendInventory)
+	}
 	{
 		// 用户接口
 		user := authenticated.Group("/user")
@@ -89,6 +124,25 @@ func RegisterUserRoutes(
 			keys.DELETE("/:id", h.APIKey.Delete)
 		}
 
+		// Native workbench uses owned keys server-side, then dispatches through
+		// the same API-key gateway as external clients (including billing).
+		workbenchHandler := handler.NewImageWorkbenchHandler(apiKeyService, engine, compositeResolver)
+		workbench := authenticated.Group("/image-workbench")
+		{
+			workbench.GET("/models", workbenchHandler.Models)
+			workbench.POST("/generations", workbenchHandler.Generations)
+			workbench.POST("/edits", workbenchHandler.Edits)
+		}
+		mediaHandler := handler.NewWorkbenchMediaHandler(apiKeyService, engine, compositeResolver, h.Gateway)
+		media := authenticated.Group("/workbench")
+		{
+			media.GET("/models", mediaHandler.Models)
+			media.POST("/videos", mediaHandler.CreateVideo)
+			media.GET("/videos/:task_id", mediaHandler.VideoStatus)
+			media.GET("/videos/:task_id/content", mediaHandler.VideoContent)
+			media.POST("/chat/completions", mediaHandler.ChatCompletions)
+		}
+
 		// 用户可用分组（非管理员接口）
 		groups := authenticated.Group("/groups")
 		{
@@ -110,6 +164,8 @@ func RegisterUserRoutes(
 			usage.GET("/errors", h.Usage.ListErrors)
 			usage.GET("/errors/:id", h.Usage.GetErrorDetail)
 			usage.GET("/:id", h.Usage.GetByID)
+			usage.GET("/:id/timing", h.Usage.ObserverTiming)
+			usage.GET("/filter-options", h.Usage.ObserverFilterOptions)
 			usage.GET("/stats", h.Usage.Stats)
 			// User dashboard endpoints
 			usage.GET("/dashboard/stats", h.Usage.DashboardStats)
@@ -124,6 +180,38 @@ func RegisterUserRoutes(
 		{
 			announcements.GET("", h.Announcement.List)
 			announcements.POST("/:id/read", h.Announcement.MarkRead)
+		}
+
+		// 工单
+		tickets := authenticated.Group("/tickets")
+		{
+			tickets.GET("", h.Admin.Ticket.ListMine)
+			tickets.POST("", h.Admin.Ticket.Create)
+			tickets.GET("/:id", h.Admin.Ticket.GetMine)
+			tickets.POST("/:id/replies", h.Admin.Ticket.ReplyMine)
+			tickets.POST("/:id/close", h.Admin.Ticket.CloseMine)
+		}
+
+		// 账单：月账单与用量导出
+		billing := authenticated.Group("/billing")
+		{
+			billing.GET("/statement", h.Admin.BillingExport.Statement)
+			billing.GET("/export", h.Admin.BillingExport.Export)
+			if h.Admin.Invoice != nil {
+				invoice := billing.Group("/invoices")
+				invoice.GET("/orders", h.Admin.Invoice.Orders)
+				invoice.GET("/settings", h.Admin.Invoice.Settings)
+				invoice.GET("/titles", h.Admin.Invoice.Titles)
+				invoice.POST("/titles", h.Admin.Invoice.SaveTitle)
+				invoice.DELETE("/titles/:id", h.Admin.Invoice.ArchiveTitle)
+				invoice.POST("/reconcile", h.Admin.Invoice.Reconcile)
+				invoice.GET("/sources", h.Admin.Invoice.Sources)
+				invoice.GET("/order-marks", h.Admin.Invoice.OrderMarks)
+				invoice.GET("/requests", h.Admin.Invoice.Requests)
+				invoice.POST("/requests", h.Admin.Invoice.Apply)
+				invoice.GET("/requests/:id/pdf", h.Admin.Invoice.PDF)
+				invoice.POST("/requests/:id/cancel", h.Admin.Invoice.Cancel)
+			}
 		}
 
 		// 卡密兑换
@@ -149,6 +237,21 @@ func RegisterUserRoutes(
 			monitors.GET("/:id/status", h.ChannelMonitor.GetStatus)
 		}
 
+		// 鹈鹕测智展示（用户只读；功能关闭时返回空画廊）
+		showcase := authenticated.Group("/pelican-showcase")
+		{
+			showcase.GET("", h.PelicanShowcase.List)
+			showcase.GET("/items/:id", h.PelicanShowcase.GetItem)
+		}
+
+		// 排行榜与赛季等级（用户只读；功能关闭时返回 enabled=false）
+		leaderboard := authenticated.Group("/leaderboard")
+		leaderboard.Use(panelRateLimiter.Heavy())
+		{
+			leaderboard.GET("", h.Leaderboard.Board)
+			leaderboard.GET("/season", h.Leaderboard.Season)
+		}
+
 		// V2 passive views require feature on + mode=v2.
 		monitorV2 := authenticated.Group("/channel-monitor-v2")
 		monitorV2.Use(panelRateLimiter.Heavy())
@@ -160,6 +263,13 @@ func RegisterUserRoutes(
 			monitorV2.GET("/matrix", h.ChannelMonitorV2.Matrix)
 			monitorV2.GET("/errors", h.ChannelMonitorV2.Errors)
 			monitorV2.GET("/users", h.ChannelMonitorV2.Users)
+		}
+		if h.ChannelMonitorV3 != nil {
+			monitorV3 := authenticated.Group("/channel-monitor-v3")
+			monitorV3.Use(panelRateLimiter.Heavy())
+			monitorV3.Use(channelMonitorModeV3Guard(settingService))
+			monitorV3.GET("/status", h.ChannelMonitorV3.Status)
+			monitorV3.GET("/incidents", h.ChannelMonitorV3.Incidents)
 		}
 	}
 }

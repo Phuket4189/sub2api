@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -33,16 +35,8 @@ const (
 	GrokMediaEndpointVideoContent      GrokMediaEndpoint = "video_content"
 
 	// Official xAI Imagine image-edit limit.
-	grokMediaMaxEditSourceImages = 5
+	grokMediaMaxEditSourceImages = 3
 )
-
-type GrokMediaInputValidationError struct {
-	Reason string
-}
-
-func (e *GrokMediaInputValidationError) Error() string {
-	return e.Reason
-}
 
 func (e GrokMediaEndpoint) RequiresRequestBody() bool {
 	return !e.IsVideoLookupRequest()
@@ -143,7 +137,7 @@ func ParseGrokMediaRequest(contentType string, body []byte) GrokMediaRequestInfo
 	info.AspectRatio = strings.TrimSpace(info.AspectRatio)
 	info.ImageResolution = grokImagineImageResolution(info.ImageResolution)
 	info.Resolution = NormalizeVideoBillingResolutionOrDefault(info.Resolution)
-	info.DurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(info.DurationSeconds)
+	info.DurationSeconds = NormalizeVideoBillingDurationForModel(info.Model, info.DurationSeconds)
 	if info.N <= 0 {
 		info.N = 1
 	}
@@ -471,7 +465,7 @@ func (s *OpenAIGatewayService) StoreGrokVideoPendingBilling(
 		pending.VideoResolution = NormalizeVideoBillingResolutionOrDefault(pending.VideoResolution)
 	}
 	if pending.VideoDurationSeconds > 0 {
-		pending.VideoDurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(pending.VideoDurationSeconds)
+		pending.VideoDurationSeconds = NormalizeVideoBillingDurationForModel(pending.Model, pending.VideoDurationSeconds)
 	}
 	// Always stamp create-accept time when missing so deferred duration_ms is E2E.
 	if strings.TrimSpace(pending.CreatedAt) == "" {
@@ -636,7 +630,7 @@ func ExtractGrokVideoBillingFromStatusBody(statusBody []byte, pending *GrokVideo
 		resolution = NormalizeVideoBillingResolutionOrDefault(resolution)
 	}
 	if durationSeconds > 0 {
-		durationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds)
+		durationSeconds = NormalizeVideoBillingDurationForModel(model, durationSeconds)
 	}
 	responseID := extractGrokMediaVideoRequestID(statusBody)
 	if responseID == "" {
@@ -663,6 +657,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	contentType string,
 ) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
+	if c != nil && endpoint != GrokMediaEndpointImagesGenerations && endpoint != GrokMediaEndpointImagesEdits {
+		c.Set(videoPublicContextKey, true)
+	}
 	if account == nil {
 		return nil, fmt.Errorf("grok account is required")
 	}
@@ -682,15 +679,29 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		return nil, err
 	}
 
-	body, contentType, err = prepareGrokMediaForwardBody(endpoint, body, contentType)
-	if err != nil {
-		return nil, err
+	if usesOpenAIVideoProtocol(account) && endpoint.RequiresRequestBody() {
+		body, err = prepareOpenAIVideoBody(account, endpoint, body)
+		if err != nil {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return nil, err
+		}
+		contentType = "application/json"
 	}
-	body, contentType, err = normalizeGrokMediaForwardBody(endpoint, body, contentType)
-	if err != nil {
-		return nil, err
+	if !usesOpenAIVideoProtocol(account) {
+		body, contentType, err = prepareGrokMediaForwardBody(endpoint, body, contentType)
+		if err != nil {
+			return nil, err
+		}
+		body, contentType, err = normalizeGrokMediaForwardBody(endpoint, body, contentType)
+		if err != nil {
+			return nil, err
+		}
 	}
 	requestInfo := ParseGrokMediaRequest(contentType, body)
+	if usesOpenAIVideoProtocol(account) && endpoint.RequiresRequestBody() {
+		requestInfo.Resolution = NormalizeVideoBillingResolutionOrDefault(gjson.GetBytes(body, "resolution").String())
+	}
 	upstreamModel := requestInfo.Model
 	if endpoint.RequiresRequestBody() && gjson.ValidBytes(body) {
 		if mappedModel := strings.TrimSpace(account.GetMappedModel(requestInfo.Model)); mappedModel != "" {
@@ -714,6 +725,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	defer releaseUpstreamCtx()
+	if usesOpenAIVideoProtocol(account) {
+		upstreamCtx = WithHTTPUpstreamRedirectsDisabled(upstreamCtx)
+	}
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, endpoint.httpMethod(), targetURL, bodyReader)
 	if err != nil {
 		return nil, err
@@ -731,23 +745,39 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		upstreamReq.Header.Set("Content-Type", contentType)
 	}
 	// 账号级请求头覆写最后应用，配置值优先于内置默认头。
-	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
+	account.ApplyHeaderOverrides(upstreamReq.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 	upstreamStart := time.Now()
-	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.httpUpstream.Do(WithAccountTrafficRequest(upstreamReq, account), proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
+		if usesOpenAIVideoProtocol(account) && endpoint.IsGenerationRequest() {
+			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "Video creation transport failed; submission outcome is unknown, do not automatically retry"}})
+			return nil, fmt.Errorf("video create transport: %w", err)
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	requestIDHeader := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id"))
 	requestModel := requestInfo.Model
+	if usesOpenAIVideoProtocol(account) && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "Video upstream redirects are not supported"}})
+		return nil, fmt.Errorf("video upstream redirect rejected")
+	}
 	if resp.StatusCode >= 400 {
+		if usesOpenAIVideoProtocol(account) && endpoint.IsGenerationRequest() {
+			raw, readErr := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+			if readErr != nil {
+				return nil, readErr
+			}
+			writeGrokMediaResponse(c, resp, raw, s.responseHeaderFilter)
+			return nil, fmt.Errorf("video upstream returned %d", resp.StatusCode)
+		}
 		return s.handleGrokMediaErrorResponse(ctx, resp, c, account, requestIDHeader, requestModel)
 	}
 
@@ -766,7 +796,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			}
 		}
 	}
-	if endpoint == GrokMediaEndpointVideoStatus {
+	if endpoint == GrokMediaEndpointVideoStatus && !usesOpenAIVideoProtocol(account) {
 		respBody = rewriteGrokMediaVideoContentURLs(
 			respBody,
 			requestID,
@@ -774,7 +804,11 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		)
 	}
 	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
-	usage := grokMediaUsageFromResponse(endpoint, requestInfo, respBody)
+	billingBody := respBody
+	if usesOpenAIVideoProtocol(account) {
+		billingBody = openAIVideoBillingBody(respBody)
+	}
+	usage := grokMediaUsageFromResponse(endpoint, requestInfo, billingBody)
 	resultModel := requestModel
 	resultBillingModel := requestModel
 	if endpoint == GrokMediaEndpointVideoStatus {
@@ -835,14 +869,14 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(statusURL) {
 		applyGrokCLIHeaders(statusReq.Header)
 	}
-	account.ApplyHeaderOverrides(statusReq.Context(), statusReq.Header)
+	account.ApplyHeaderOverrides(statusReq.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 	upstreamStart := time.Now()
-	statusResp, err := s.httpUpstream.Do(statusReq, proxyURL, account.ID, account.Concurrency)
+	statusResp, err := s.httpUpstream.Do(WithAccountTrafficRequest(statusReq, account), proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -863,7 +897,15 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, err
 	}
 
-	contentURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
+	if usesOpenAIVideoProtocol(account) {
+		statusBody = openAIVideoBillingBody(statusBody)
+	}
+	var contentURL string
+	if usesOpenAIVideoProtocol(account) {
+		contentURL, err = openAIVideoContentURL(account, statusBody)
+	} else {
+		contentURL, err = grokMediaSignedVideoContentURL(statusBody, requestID)
+	}
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, err
@@ -898,10 +940,10 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		if account.IsGrokOAuth() && isGrokCLIProxyTarget(contentURL) {
 			applyGrokCLIHeaders(contentReq.Header)
 		}
-		account.ApplyHeaderOverrides(contentReq.Context(), contentReq.Header)
+		account.ApplyHeaderOverrides(contentReq.Header)
 	}
 
-	contentResp, err := s.httpUpstream.Do(contentReq, proxyURL, account.ID, account.Concurrency)
+	contentResp, err := s.httpUpstream.Do(WithAccountTrafficRequest(contentReq, account), proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -1014,7 +1056,7 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 		images = append(images, grokMediaImageObject(dataURL))
 	}
 	if len(images) > grokMediaMaxEditSourceImages {
-		return nil, "", &GrokMediaInputValidationError{Reason: fmt.Sprintf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)}
+		return nil, "", fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
 	}
 	if len(images) > 0 {
 		payload["image"] = images[0]
@@ -1045,7 +1087,7 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 func normalizeGrokMediaJSONImageRefs(body []byte) ([]byte, error) {
 	info := ParseGrokMediaRequest("application/json", body)
 	if len(info.InputImageURLs) > grokMediaMaxEditSourceImages {
-		return nil, &GrokMediaInputValidationError{Reason: fmt.Sprintf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)}
+		return nil, fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
 	}
 	out := body
 	var err error
@@ -1274,6 +1316,11 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 	// Reconcile readiness before configurable passthrough branches can return;
 	// otherwise a Grok 429 can remain schedulable.
 	s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	if isPublicVideoRequest(c) {
+		writePublicVideoError(c, resp.StatusCode, body)
+		return nil, fmt.Errorf("video provider status %d", resp.StatusCode)
+	}
+
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(grokUpstreamErrorMessage(body)))
 	if upstreamMsg == "" {
 		upstreamMsg = fmt.Sprintf("xAI upstream returned status %d", resp.StatusCode)
@@ -1406,6 +1453,10 @@ func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, fi
 	if c == nil || resp == nil {
 		return
 	}
+	if isPublicVideoRequest(c) {
+		writePublicVideoResponse(c, resp, body)
+		return
+	}
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, filter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
@@ -1419,6 +1470,43 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) error {
 		return fmt.Errorf("grok media content response is incomplete")
 	}
 
+	if isPublicVideoRequest(c) {
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			if v := resp.Header.Get("Content-Range"); regexp.MustCompile(`^bytes \*/[0-9]+$`).MatchString(v) {
+				c.Header("Content-Range", v)
+			}
+			c.Header("Accept-Ranges", "bytes")
+			writePublicVideoError(c, resp.StatusCode, nil)
+			return nil
+		}
+		if resp.StatusCode >= 300 {
+			writePublicVideoError(c, resp.StatusCode, nil)
+			return fmt.Errorf("video content unavailable")
+		}
+		reader := bufio.NewReader(resp.Body)
+		prefix, _ := reader.Peek(512)
+		trimmed := bytes.TrimSpace(prefix)
+		mimeType := strings.ToLower(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+		mediaHeader := (len(prefix) >= 8 && string(prefix[4:8]) == "ftyp") || (len(prefix) >= 4 && bytes.Equal(prefix[:4], []byte{0x1a, 0x45, 0xdf, 0xa3}))
+		initialRange := resp.StatusCode != http.StatusPartialContent || strings.HasPrefix(resp.Header.Get("Content-Range"), "bytes 0-")
+		if initialRange && !mediaHeader {
+			writePublicVideoError(c, 502, prefix)
+			return fmt.Errorf("video content signature missing")
+		}
+		if mimeType == "" && mediaHeader {
+			mimeType = "application/octet-stream"
+			resp.Header.Set("Content-Type", mimeType)
+		}
+		if (!strings.HasPrefix(mimeType, "video/") && mimeType != "application/octet-stream") || len(trimmed) == 0 || trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '<' {
+			writePublicVideoError(c, 502, prefix)
+			return fmt.Errorf("video content response is not media")
+		}
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{reader, resp.Body}
+		resp.Header.Set("Content-Disposition", `inline; filename="video.mp4"`)
+	}
 	for _, name := range []string{
 		"Content-Type",
 		"Content-Length",

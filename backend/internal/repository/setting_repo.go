@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -80,6 +81,19 @@ func (r *settingRepository) Set(ctx context.Context, key, value string) error {
 		OnConflictColumns(setting.FieldKey).
 		UpdateNewValues().
 		Exec(ctx)
+}
+
+// SetIfAbsent preserves the original consent evidence under concurrent retries.
+// Unlike Set, it never updates an existing value or its original timestamp.
+func (r *settingRepository) SetIfAbsent(ctx context.Context, key, value string) error {
+	err := r.client.Setting.Create().SetKey(key).SetValue(value).
+		SetUpdatedAt(time.Now()).OnConflictColumns(setting.FieldKey).DoNothing().Exec(ctx)
+	// Ent requests RETURNING id even for Exec. A conflicting DO NOTHING insert
+	// therefore returns no row; it is a successful preservation of the original.
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 // ReplaceExistingAdminAPIKey 原子轮换仍存在的旧版管理员密钥。

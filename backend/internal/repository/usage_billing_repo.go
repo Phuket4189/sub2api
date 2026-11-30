@@ -178,7 +178,21 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		}
 	}
 
-	if cmd.BalanceCost > 0 {
+	if cmd.TrialInventoryID > 0 {
+		var owner, keyID int64
+		if err := tx.QueryRowContext(ctx, `SELECT user_id,api_key_id FROM gacha_inventory WHERE id=$1 FOR UPDATE`, cmd.TrialInventoryID).Scan(&owner, &keyID); err != nil {
+			return err
+		}
+		if owner != cmd.UserID || keyID != cmd.APIKeyID {
+			return errors.New("trial billing ownership mismatch")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE gacha_inventory SET used_cost=used_cost+$1,updated_at=NOW() WHERE id=$2`, cmd.BalanceCost, cmd.TrialInventoryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM gacha_trial_cost_reservations WHERE request_token=$1 AND api_key_id=$2`, cmd.TrialReservationToken, cmd.APIKeyID); err != nil {
+			return err
+		}
+	} else if cmd.BalanceCost > 0 {
 		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
 		if err != nil {
 			return err

@@ -277,12 +277,14 @@ func (s *GroupService) GetStats(ctx context.Context, id int64) (map[string]any, 
 	}
 
 	stats := map[string]any{
-		"id":              group.ID,
-		"name":            group.Name,
-		"rate_multiplier": group.RateMultiplier,
-		"is_exclusive":    group.IsExclusive,
-		"status":          group.Status,
-		"account_count":   accountCount,
+		"id":                       group.ID,
+		"name":                     group.Name,
+		"rate_multiplier":          group.EffectiveRateMultiplier(),
+		"standard_rate_multiplier": GroupStandardRate(group.ID, group.RateMultiplier),
+		"pricing_offer":            GetGroupPriceOffer(group.ID),
+		"is_exclusive":             group.IsExclusive,
+		"status":                   group.Status,
+		"account_count":            accountCount,
 	}
 
 	return stats, nil

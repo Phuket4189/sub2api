@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/inframetrics"
+	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -71,6 +73,12 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 	return body.data, err
 }
 
+// ReadRequestBodyWithPreallocLimit preserves native callers' stricter decoded cap.
+func ReadRequestBodyWithPreallocLimit(req *http.Request, maxDecodedBytes int64) ([]byte, error) {
+	body, err := readRequestBodyWithBudgetLimit(req, maxDecodedBytes)
+	return body.data, err
+}
+
 // requestBodyBuffer carries only allocations owned by the current helper.
 // Borrowed input (notably PrereadBody) has no charge to release: its original
 // owner may still retain it even if normalization creates a replacement.
@@ -86,6 +94,16 @@ func (b *requestBodyBuffer) release(ctx context.Context) {
 }
 
 func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
+	return readRequestBodyWithBudgetLimit(req, 0)
+}
+
+func readRequestBodyWithBudgetLimit(req *http.Request, maxDecodedBytes int64) (result requestBodyBuffer, resultErr error) {
+	defer func() {
+		if resultErr == nil && req != nil {
+			inframetrics.ObserveBody(req.Context(), result.data)
+			requestcapture.FromContext(req.Context()).ClientRequest(result.data, req.Header.Get("Content-Type"), req.Header)
+		}
+	}()
 	if req == nil || req.Body == nil {
 		return requestBodyBuffer{}, nil
 	}
@@ -93,6 +111,9 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 		return requestBodyBuffer{}, err
 	}
 	if preread, ok := req.Body.(*PrereadBody); ok {
+		if maxDecodedBytes > 0 && int64(len(preread.Bytes())) > maxDecodedBytes {
+			return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecodedBytes}
+		}
 		return requestBodyBuffer{data: preread.Bytes()}, nil
 	}
 
@@ -120,11 +141,15 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
 	if enc == "" || enc == "identity" {
+		if maxDecodedBytes > 0 && int64(len(raw.data)) > maxDecodedBytes {
+			raw.release(req.Context())
+			return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecodedBytes}
+		}
 		return raw, nil
 	}
 
 	defer raw.release(req.Context())
-	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data)
+	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data, maxDecodedBytes)
 	if err != nil {
 		return requestBodyBuffer{}, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
 	}
@@ -230,7 +255,11 @@ func decompressRequestBody(encoding string, raw []byte) ([]byte, error) {
 	return body.data, err
 }
 
-func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw []byte) (requestBodyBuffer, error) {
+func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw []byte, limits ...int64) (requestBodyBuffer, error) {
+	maxDecodedBytes := int64(maxDecompressedBodySize)
+	if len(limits) > 0 && limits[0] > 0 {
+		maxDecodedBytes = limits[0]
+	}
 	var reader io.Reader
 	switch encoding {
 	case "zstd":
@@ -264,13 +293,13 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	default:
 		return requestBodyBuffer{}, errors.New("unsupported Content-Encoding")
 	}
-	decoded, err := readRequestBodyChunksWithBudget(ctx, io.LimitReader(reader, maxDecompressedBodySize+1), requestBodyReadInitCap, -1)
+	decoded, err := readRequestBodyChunksWithBudget(ctx, io.LimitReader(reader, maxDecodedBytes+1), requestBodyReadInitCap, -1)
 	if err != nil {
 		return requestBodyBuffer{}, err
 	}
-	if len(decoded.data) > maxDecompressedBodySize {
+	if int64(len(decoded.data)) > maxDecodedBytes {
 		decoded.release(ctx)
-		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecompressedBodySize}
+		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecodedBytes}
 	}
 	return decoded, nil
 }

@@ -765,7 +765,14 @@ func sanitizeBedrockThinking(body []byte, modelID string) []byte {
 	}
 
 	if claude.IsSonnet55(modelID) {
-		return adaptThinkingToClaude55(body, modelID)
+		switch thinkingType {
+		case "enabled":
+			body, _ = sjson.SetBytes(body, "thinking.type", "adaptive")
+			body, _ = sjson.DeleteBytes(body, "thinking.budget_tokens")
+		case "disabled":
+			body, _ = sjson.SetBytes(body, "thinking.type", "between_tools")
+		}
+		return body
 	}
 
 	if isBedrockOpus47OrNewer(modelID) {

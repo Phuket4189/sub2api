@@ -26,10 +26,11 @@ type Announcement struct {
 }
 
 type UserAnnouncement struct {
-	ID         int64  `json:"id"`
-	Title      string `json:"title"`
-	Content    string `json:"content"`
-	NotifyMode string `json:"notify_mode"`
+	ID            int64                              `json:"id"`
+	Title         string                             `json:"title"`
+	Content       string                             `json:"content"`
+	NotifyMode    string                             `json:"notify_mode"`
+	Advertisement *service.AnnouncementAdvertisement `json:"advertisement,omitempty"`
 
 	StartsAt *time.Time `json:"starts_at,omitempty"`
 	EndsAt   *time.Time `json:"ends_at,omitempty"`
@@ -65,14 +66,15 @@ func UserAnnouncementFromService(a *service.UserAnnouncement) *UserAnnouncement 
 		return nil
 	}
 	return &UserAnnouncement{
-		ID:         a.Announcement.ID,
-		Title:      a.Announcement.Title,
-		Content:    a.Announcement.Content,
-		NotifyMode: a.Announcement.NotifyMode,
-		StartsAt:   a.Announcement.StartsAt,
-		EndsAt:     a.Announcement.EndsAt,
-		ReadAt:     a.ReadAt,
-		CreatedAt:  a.Announcement.CreatedAt,
-		UpdatedAt:  a.Announcement.UpdatedAt,
+		ID:            a.Announcement.ID,
+		Title:         a.Announcement.Title,
+		Content:       a.Announcement.Content,
+		NotifyMode:    a.Announcement.NotifyMode,
+		Advertisement: a.Announcement.Targeting.Advertisement,
+		StartsAt:      a.Announcement.StartsAt,
+		EndsAt:        a.Announcement.EndsAt,
+		ReadAt:        a.ReadAt,
+		CreatedAt:     a.Announcement.CreatedAt,
+		UpdatedAt:     a.Announcement.UpdatedAt,
 	}
 }
