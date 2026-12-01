@@ -39,7 +39,10 @@ const (
 	openAIChatGPTFilesURL                  = "https://chatgpt.com/backend-api/files"
 	openAIImageBackendUserAgent            = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	openAIImageMaxDownloadBytes            = 20 << 20 // 20MB per image download
-	openAIImageMaxUploadPartSize           = 50 << 20 // OpenAI's documented per-image limit for GPT image edits
+	openAIImageMaxReferenceImages          = 10
+	openAIImageMaxUploadPartSize           = 20 << 20
+	openAIImageMaxTotalUploadBytes         = 50 << 20
+	openAIImageMaxOutputCount              = 10
 	openAIImagesResponsesMainModel         = "gpt-5.6-luna"
 	openAIImagesVerbatimPromptInstructions = "When invoking the image_generation tool, use the user's image prompt verbatim. Do not rewrite, expand, summarize, embellish, translate, normalize punctuation, or add or remove visual details or constraints. Preserve the original language, wording, capitalization, quotes, and punctuation exactly."
 )
@@ -267,50 +270,55 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 }
 
 func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
-	if modelResult := gjson.GetBytes(body, "model"); modelResult.Exists() {
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() || hasDuplicateJSONObjectKeys(root) {
+		return fmt.Errorf("image request must be a JSON object with unique fields")
+	}
+	if modelResult := root.Get("model"); modelResult.Exists() {
 		req.Model = strings.TrimSpace(modelResult.String())
 		req.ExplicitModel = req.Model != ""
 	}
-	req.Prompt = strings.TrimSpace(gjson.GetBytes(body, "prompt").String())
+	req.Prompt = strings.TrimSpace(root.Get("prompt").String())
 
-	if streamResult := gjson.GetBytes(body, "stream"); streamResult.Exists() {
+	if streamResult := root.Get("stream"); streamResult.Exists() {
 		if streamResult.Type != gjson.True && streamResult.Type != gjson.False {
 			return fmt.Errorf("invalid stream field type")
 		}
 		req.Stream = streamResult.Bool()
 	}
 
-	if nResult := gjson.GetBytes(body, "n"); nResult.Exists() {
+	if nResult := root.Get("n"); nResult.Exists() {
 		if nResult.Type != gjson.Number {
 			return fmt.Errorf("invalid n field type")
 		}
-		req.N = int(nResult.Int())
-		if req.N <= 0 {
-			return fmt.Errorf("n must be greater than 0")
+		n, err := parseImageOutputCount(nResult.Raw)
+		if err != nil {
+			return err
 		}
+		req.N = n
 	}
 
-	if sizeResult := gjson.GetBytes(body, "size"); sizeResult.Exists() {
+	if sizeResult := root.Get("size"); sizeResult.Exists() {
 		req.Size = strings.TrimSpace(sizeResult.String())
 		req.ExplicitSize = req.Size != ""
 	}
-	req.ResponseFormat = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "response_format").String()))
-	req.Quality = strings.TrimSpace(gjson.GetBytes(body, "quality").String())
-	req.Complexity = strings.TrimSpace(gjson.GetBytes(body, "complexity").String())
-	req.Background = strings.TrimSpace(gjson.GetBytes(body, "background").String())
-	req.OutputFormat = strings.TrimSpace(gjson.GetBytes(body, "output_format").String())
-	req.Moderation = strings.TrimSpace(gjson.GetBytes(body, "moderation").String())
-	req.InputFidelity = strings.TrimSpace(gjson.GetBytes(body, "input_fidelity").String())
-	req.Style = strings.TrimSpace(gjson.GetBytes(body, "style").String())
-	req.HasMask = gjson.GetBytes(body, "mask").Exists()
-	if outputCompression := gjson.GetBytes(body, "output_compression"); outputCompression.Exists() {
+	req.ResponseFormat = strings.ToLower(strings.TrimSpace(root.Get("response_format").String()))
+	req.Quality = strings.TrimSpace(root.Get("quality").String())
+	req.Complexity = strings.TrimSpace(root.Get("complexity").String())
+	req.Background = strings.TrimSpace(root.Get("background").String())
+	req.OutputFormat = strings.TrimSpace(root.Get("output_format").String())
+	req.Moderation = strings.TrimSpace(root.Get("moderation").String())
+	req.InputFidelity = strings.TrimSpace(root.Get("input_fidelity").String())
+	req.Style = strings.TrimSpace(root.Get("style").String())
+	req.HasMask = root.Get("mask").Exists()
+	if outputCompression := root.Get("output_compression"); outputCompression.Exists() {
 		if outputCompression.Type != gjson.Number {
 			return fmt.Errorf("invalid output_compression field type")
 		}
 		v := int(outputCompression.Int())
 		req.OutputCompression = &v
 	}
-	if partialImages := gjson.GetBytes(body, "partial_images"); partialImages.Exists() {
+	if partialImages := root.Get("partial_images"); partialImages.Exists() {
 		if partialImages.Type != gjson.Number {
 			return fmt.Errorf("invalid partial_images field type")
 		}
@@ -325,55 +333,62 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 		{"frame_duration_ms", &req.FrameDurationMS},
 		{"svg", &req.SVG},
 	} {
-		if value := gjson.GetBytes(body, field.name); value.Exists() {
+		if value := root.Get(field.name); value.Exists() {
 			if err := json.Unmarshal([]byte(value.Raw), field.dest); err != nil {
 				return fmt.Errorf("invalid %s field: %w", field.name, err)
 			}
 		}
 	}
-	if req.IsEdits() {
-		images := gjson.GetBytes(body, "images")
-		if images.Exists() {
-			if !images.IsArray() {
-				return fmt.Errorf("invalid images field type")
-			}
-			for _, item := range images.Array() {
-				if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
-					req.InputImageURLs = append(req.InputImageURLs, imageURL)
-					continue
-				}
-				if item.Get("file_id").Exists() {
-					return fmt.Errorf("images[].file_id is not supported (use images[].image_url instead)")
-				}
-			}
+	var budget imageUploadBudget
+	if images := root.Get("images"); images.Exists() {
+		if !images.IsArray() {
+			return fmt.Errorf("invalid images field type")
 		}
-		if maskImageURL := strings.TrimSpace(gjson.GetBytes(body, "mask.image_url").String()); maskImageURL != "" {
-			req.MaskImageURL = maskImageURL
-			req.HasMask = true
+		if images.Get("#").Int() > openAIImageMaxReferenceImages {
+			return fmt.Errorf("images cannot contain more than %d items", openAIImageMaxReferenceImages)
 		}
-		if gjson.GetBytes(body, "mask.file_id").Exists() {
-			return fmt.Errorf("mask.file_id is not supported (use mask.image_url instead)")
+		for _, item := range images.Array() {
+			imageURL, err := openAIJSONImageURL("images[]", item, &budget)
+			if err != nil {
+				return err
+			}
+			req.InputImageURLs = append(req.InputImageURLs, imageURL)
 		}
-		if markup := gjson.GetBytes(body, "markup"); markup.Exists() && markup.Type != gjson.Null {
-			if !markup.IsObject() {
-				return fmt.Errorf("invalid markup field type")
+	}
+	if req.IsEdits() && len(req.InputImageURLs) == 0 {
+		return fmt.Errorf("images[].image_url is required")
+	}
+	for _, field := range []struct {
+		name string
+		dest *string
+	}{{"mask", &req.MaskImageURL}, {"markup", &req.MarkupImageURL}} {
+		if obj := root.Get(field.name); obj.Exists() && obj.Type != gjson.Null {
+			imageURL, err := openAIJSONImageURL(field.name, obj, &budget)
+			if err != nil {
+				return err
 			}
-			if markup.Get("file_id").Exists() {
-				return fmt.Errorf("markup.file_id is not supported (use markup.image_url instead)")
-			}
-			req.MarkupImageURL = strings.TrimSpace(markup.Get("image_url").String())
-			if req.MarkupImageURL == "" {
-				return fmt.Errorf("markup.image_url is required")
-			}
-		}
-		if len(req.InputImageURLs) == 0 {
-			return fmt.Errorf("images[].image_url is required")
+			*field.dest = imageURL
 		}
 	}
 	req.HasNativeOptions = hasOpenAINativeImageOptions(func(path string) bool {
-		return gjson.GetBytes(body, path).Exists()
+		return root.Get(path).Exists()
 	})
 	return nil
+}
+
+func openAIJSONImageURL(field string, obj gjson.Result, budget *imageUploadBudget) (string, error) {
+	if !obj.IsObject() || hasDuplicateJSONObjectKeys(obj) {
+		return "", fmt.Errorf("%s must be an image object with unique fields", field)
+	}
+	if obj.Get("file_id").Exists() {
+		return "", fmt.Errorf("%s.file_id is not supported (use %s.image_url instead)", field, field)
+	}
+	raw := obj.Get("image_url")
+	imageURL := strings.TrimSpace(raw.Str)
+	if raw.Type != gjson.String || imageURL == "" {
+		return "", fmt.Errorf("%s.image_url is required", field)
+	}
+	return imageURL, budget.addURL(field+".image_url", imageURL)
 }
 
 func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *OpenAIImagesRequest) error {
@@ -386,6 +401,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 		return fmt.Errorf("multipart boundary is required")
 	}
 
+	var budget imageUploadBudget
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
 	for {
 		part, err := reader.NextPart()
@@ -396,54 +412,36 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 			return fmt.Errorf("read multipart body: %w", err)
 		}
 		name := strings.TrimSpace(part.FormName())
-		if name == "" {
-			_ = part.Close()
+		ref := isReferenceImageField(name)
+		if ref || name == "mask" || name == "markup" {
+			if ref && len(req.Uploads) >= openAIImageMaxReferenceImages {
+				return fmt.Errorf("images cannot contain more than %d items", openAIImageMaxReferenceImages)
+			}
+			upload, err := budget.readUpload(name, part)
+			if err != nil {
+				return err
+			}
+			switch name {
+			case "mask":
+				req.MaskUpload, req.HasMask = &upload, true
+			case "markup":
+				req.MarkupUpload, req.HasNativeOptions = &upload, true
+			default:
+				req.Uploads = append(req.Uploads, upload)
+			}
 			continue
 		}
-
-		// Read one byte past the limit so an oversized part is rejected instead of
-		// being cut short and forwarded upstream as a corrupt image.
+		if name == "" {
+			continue
+		}
 		data, err := io.ReadAll(io.LimitReader(part, openAIImageMaxUploadPartSize+1))
-		_ = part.Close()
 		if err != nil {
 			return fmt.Errorf("read multipart field %s: %w", name, err)
 		}
 		if len(data) > openAIImageMaxUploadPartSize {
 			return fmt.Errorf("multipart field %q exceeds the %d MB per-part limit", name, openAIImageMaxUploadPartSize>>20)
 		}
-
-		fileName := strings.TrimSpace(part.FileName())
-		if fileName != "" {
-			partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
-			if (name == "mask" || name == "markup") && len(data) > 0 {
-				width, height := parseOpenAIImageDimensions(part.Header)
-				upload := OpenAIImagesUpload{
-					FieldName:   name,
-					FileName:    fileName,
-					ContentType: partContentType,
-					Data:        data,
-					Width:       width,
-					Height:      height,
-				}
-				if name == "mask" {
-					req.HasMask = true
-					req.MaskUpload = &upload
-				} else {
-					req.HasNativeOptions = true
-					req.MarkupUpload = &upload
-				}
-			}
-			if name == "image" || strings.HasPrefix(name, "image[") {
-				width, height := parseOpenAIImageDimensions(part.Header)
-				req.Uploads = append(req.Uploads, OpenAIImagesUpload{
-					FieldName:   name,
-					FileName:    fileName,
-					ContentType: partContentType,
-					Data:        data,
-					Width:       width,
-					Height:      height,
-				})
-			}
+		if part.FileName() != "" {
 			continue
 		}
 
@@ -466,9 +464,9 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 			}
 			req.Stream = parsed
 		case "n":
-			n, err := strconv.Atoi(value)
-			if err != nil || n <= 0 {
-				return fmt.Errorf("n must be a positive integer")
+			n, err := parseImageOutputCount(value)
+			if err != nil {
+				return err
 			}
 			req.N = n
 		case "quality":
@@ -533,10 +531,6 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 		return fmt.Errorf("image file is required")
 	}
 	return nil
-}
-
-func parseOpenAIImageDimensions(_ textproto.MIMEHeader) (int, int) {
-	return 0, 0
 }
 
 func applyOpenAIImagesDefaults(req *OpenAIImagesRequest) {

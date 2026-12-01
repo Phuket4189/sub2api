@@ -123,12 +123,27 @@ func ExtractGrokMediaModel(contentType string, body []byte) string {
 	return ParseGrokMediaRequest(contentType, body).Model
 }
 
+// ParseGrokMediaRequest extracts metadata for videos and already-normalized
+// upstream payloads. Image ingress must use ParseGrokImageRequest instead.
 func ParseGrokMediaRequest(contentType string, body []byte) GrokMediaRequestInfo {
+	info, _ := parseGrokMediaRequest(contentType, body, false)
+	return info
+}
+
+func ParseGrokImageRequest(contentType string, body []byte) (GrokMediaRequestInfo, error) {
+	return parseGrokMediaRequest(contentType, body, true)
+}
+
+func parseGrokMediaRequest(contentType string, body []byte, imageEndpoint bool) (GrokMediaRequestInfo, error) {
 	info := GrokMediaRequestInfo{N: 1}
+	var err error
 	if gjson.ValidBytes(body) {
-		parseGrokMediaJSONRequest(body, &info)
+		err = parseGrokMediaJSONRequest(gjson.ParseBytes(body), &info, imageEndpoint)
 	} else {
-		parseGrokMediaMultipartRequest(contentType, body, &info)
+		err = parseGrokMediaMultipartRequest(contentType, body, &info, imageEndpoint)
+	}
+	if imageEndpoint && err != nil {
+		return GrokMediaRequestInfo{}, err
 	}
 	info.Model = strings.TrimSpace(info.Model)
 	info.Prompt = strings.TrimSpace(info.Prompt)
@@ -141,45 +156,73 @@ func ParseGrokMediaRequest(contentType string, body []byte) GrokMediaRequestInfo
 	if info.N <= 0 {
 		info.N = 1
 	}
-	return info
+	return info, nil
 }
 
-func parseGrokMediaJSONRequest(body []byte, info *GrokMediaRequestInfo) {
-	if info == nil {
-		return
+func grokImageCountError() error {
+	return fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
+}
+
+func parseGrokMediaJSONRequest(root gjson.Result, info *GrokMediaRequestInfo, imageEndpoint bool) error {
+	if imageEndpoint && (!root.IsObject() || hasDuplicateJSONObjectKeys(root)) {
+		return fmt.Errorf("image request must be a JSON object with unique fields")
 	}
-	info.Model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
-	info.Prompt = strings.TrimSpace(gjson.GetBytes(body, "prompt").String())
-	info.Size = strings.TrimSpace(gjson.GetBytes(body, "size").String())
-	info.AspectRatio = strings.TrimSpace(gjson.GetBytes(body, "aspect_ratio").String())
-	assignGrokMediaResolution(strings.TrimSpace(gjson.GetBytes(body, "resolution").String()), info)
-	if duration := gjson.GetBytes(body, "duration"); duration.Exists() && duration.Type == gjson.Number {
+	info.Model = strings.TrimSpace(root.Get("model").String())
+	info.Prompt = strings.TrimSpace(root.Get("prompt").String())
+	info.Size = strings.TrimSpace(root.Get("size").String())
+	info.AspectRatio = strings.TrimSpace(root.Get("aspect_ratio").String())
+	assignGrokMediaResolution(strings.TrimSpace(root.Get("resolution").String()), info)
+	if duration := root.Get("duration"); duration.Exists() && duration.Type == gjson.Number {
 		info.DurationSeconds = int(duration.Int())
 	}
-	if n := gjson.GetBytes(body, "n"); n.Exists() && n.Type == gjson.Number {
-		info.N = int(n.Int())
-	}
-	appendJSONImageURLs := func(value gjson.Result) {
-		if !value.Exists() {
-			return
+	if n := root.Get("n"); n.Exists() {
+		if imageEndpoint {
+			count, err := parseImageOutputCount(n.Raw)
+			if err != nil {
+				return err
+			}
+			info.N = count
+		} else if n.Type == gjson.Number {
+			info.N = int(n.Int())
 		}
-		switch {
-		case value.IsArray():
-			for _, item := range value.Array() {
-				if imageURL := extractGrokMediaImageURL(item); imageURL != "" {
-					info.InputImageURLs = append(info.InputImageURLs, imageURL)
+	}
+	var budget imageUploadBudget
+	for _, field := range []string{"image", "images", "reference_images", "mask"} {
+		value := root.Get(field)
+		if !value.Exists() || value.Type == gjson.Null {
+			continue
+		}
+		items := []gjson.Result{value}
+		if value.IsArray() && field != "mask" {
+			if imageEndpoint && int64(len(info.InputImageURLs))+value.Get("#").Int() > grokMediaMaxEditSourceImages {
+				return grokImageCountError()
+			}
+			items = value.Array()
+		}
+		for _, item := range items {
+			raw := extractGrokMediaImageURL(item)
+			if imageEndpoint {
+				if field != "mask" && len(info.InputImageURLs) >= grokMediaMaxEditSourceImages {
+					return grokImageCountError()
+				}
+				if item.IsObject() && hasDuplicateJSONObjectKeys(item) {
+					return fmt.Errorf("%s image object must have unique fields", field)
+				}
+				if raw == "" {
+					return fmt.Errorf("%s image URL is required", field)
+				}
+				if err := budget.addURL(field, raw); err != nil {
+					return err
 				}
 			}
-		default:
-			if imageURL := extractGrokMediaImageURL(value); imageURL != "" {
-				info.InputImageURLs = append(info.InputImageURLs, imageURL)
+			if field == "mask" {
+				info.MaskImageURL = raw
+			} else if raw != "" {
+				info.InputImageURLs = append(info.InputImageURLs, raw)
 			}
 		}
 	}
-	appendJSONImageURLs(gjson.GetBytes(body, "image"))
-	appendJSONImageURLs(gjson.GetBytes(body, "images"))
-	appendJSONImageURLs(gjson.GetBytes(body, "reference_images"))
-	info.MaskImageURL = extractGrokMediaImageURL(gjson.GetBytes(body, "mask"))
+	return nil
 }
 
 func extractGrokMediaImageURL(value gjson.Result) string {
@@ -207,59 +250,81 @@ func grokMediaImageObject(imageURL string) map[string]string {
 	return map[string]string{"url": imageURL, "type": "image_url"}
 }
 
-func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokMediaRequestInfo) {
-	if info == nil {
-		return
-	}
+func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokMediaRequestInfo, imageEndpoint bool) error {
 	mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(contentType))
 	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") {
-		return
+		return fmt.Errorf("expected a JSON or multipart/form-data request")
 	}
 	boundary := strings.TrimSpace(params["boundary"])
 	if boundary == "" {
-		return
+		return fmt.Errorf("multipart boundary is required")
 	}
+	var budget imageUploadBudget
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
-			return
+			return nil
 		}
 		if err != nil {
-			return
+			return fmt.Errorf("read multipart body: %w", err)
 		}
 		name := strings.TrimSpace(part.FormName())
 		if name == "" {
-			_ = part.Close()
 			continue
 		}
-		// The body is already bounded by the request body limit; truncating a part
-		// here would forward a corrupt image upstream.
-		data, err := io.ReadAll(part)
-		_ = part.Close()
-		if err != nil {
-			return
+		fileName := part.FileName()
+		isFile := fileName != ""
+		if imageEndpoint && (isReferenceImageField(name) || name == "mask") && part.Header.Get("Content-Type") != "" {
+			// Binary form parts do not require a filename. A text part can still
+			// carry a remote URL or a base64 data URL.
+			mediaType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+			isFile = isFile || mediaType != "text/plain"
 		}
-		fileName := strings.TrimSpace(part.FileName())
-		partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
-		if fileName != "" {
-			upload := OpenAIImagesUpload{
-				FieldName:   name,
-				FileName:    fileName,
-				ContentType: partContentType,
-				Data:        data,
+		ref := isReferenceImageField(name) || (!isFile && name == "image_url")
+		if imageEndpoint && ref && len(info.InputImageURLs)+len(info.Uploads) >= grokMediaMaxEditSourceImages {
+			return grokImageCountError()
+		}
+		if isFile {
+			if !ref && name != "mask" {
+				continue
+			}
+			var upload OpenAIImagesUpload
+			if imageEndpoint {
+				upload, err = budget.readUpload(name, part)
+			} else {
+				upload = OpenAIImagesUpload{FieldName: name, FileName: fileName, ContentType: part.Header.Get("Content-Type")}
+				upload.Data, err = io.ReadAll(part)
+			}
+			if err != nil {
+				return err
 			}
 			if name == "mask" {
 				info.MaskUpload = &upload
-				continue
-			}
-			if name == "image" || strings.HasPrefix(name, "image[") {
+			} else {
 				info.Uploads = append(info.Uploads, upload)
 			}
 			continue
 		}
 
+		data, err := io.ReadAll(part)
+		if err != nil {
+			return fmt.Errorf("read multipart field %s: %w", name, err)
+		}
 		value := strings.TrimSpace(string(data))
+		if imageEndpoint && (ref || name == "mask" || name == "mask_image_url") {
+			if value == "" {
+				return fmt.Errorf("%s image is empty", name)
+			}
+			// Without a filename the form field is a URL, not unchecked file bytes.
+			scheme, _, _ := strings.Cut(value, ":")
+			if !strings.EqualFold(scheme, "data") && !strings.EqualFold(scheme, "https") && !strings.EqualFold(scheme, "http") {
+				return fmt.Errorf("%s must be an HTTP(S) or data image URL", name)
+			}
+			if err := budget.addURL(name, value); err != nil {
+				return err
+			}
+		}
 		switch name {
 		case "model":
 			info.Model = value
@@ -276,15 +341,20 @@ func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokM
 				info.DurationSeconds = duration
 			}
 		case "n":
-			if n, err := strconv.Atoi(value); err == nil {
+			if imageEndpoint {
+				info.N, err = parseImageOutputCount(value)
+				if err != nil {
+					return err
+				}
+			} else if n, err := strconv.Atoi(value); err == nil {
 				info.N = n
-			}
-		case "image", "image_url":
-			if value != "" {
-				info.InputImageURLs = append(info.InputImageURLs, value)
 			}
 		case "mask", "mask_image_url":
 			info.MaskImageURL = value
+		default:
+			if ref && value != "" {
+				info.InputImageURLs = append(info.InputImageURLs, value)
+			}
 		}
 	}
 }
@@ -655,6 +725,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	requestID string,
 	body []byte,
 	contentType string,
+	requestInfo GrokMediaRequestInfo,
 ) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
 	if c != nil && endpoint != GrokMediaEndpointImagesGenerations && endpoint != GrokMediaEndpointImagesEdits {
@@ -687,23 +758,23 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			return nil, err
 		}
 		contentType = "application/json"
+		requestInfo = ParseGrokMediaRequest(contentType, body)
+		requestInfo.Resolution = NormalizeVideoBillingResolutionOrDefault(gjson.GetBytes(body, "resolution").String())
 	}
 	if !usesOpenAIVideoProtocol(account) {
-		body, contentType, err = prepareGrokMediaForwardBody(endpoint, body, contentType)
+		body, contentType, err = prepareGrokMediaForwardBody(endpoint, body, contentType, requestInfo)
 		if err != nil {
 			return nil, err
 		}
-		body, contentType, err = normalizeGrokMediaForwardBody(endpoint, body, contentType)
+		body, contentType, err = normalizeGrokMediaForwardBody(endpoint, body, contentType, requestInfo)
 		if err != nil {
 			return nil, err
 		}
-	}
-	requestInfo := ParseGrokMediaRequest(contentType, body)
-	if usesOpenAIVideoProtocol(account) && endpoint.RequiresRequestBody() {
-		requestInfo.Resolution = NormalizeVideoBillingResolutionOrDefault(gjson.GetBytes(body, "resolution").String())
 	}
 	upstreamModel := requestInfo.Model
 	if endpoint.RequiresRequestBody() && gjson.ValidBytes(body) {
+		requestInfo.Model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
+		upstreamModel = requestInfo.Model
 		if mappedModel := strings.TrimSpace(account.GetMappedModel(requestInfo.Model)); mappedModel != "" {
 			upstreamModel = mappedModel
 		}
@@ -1008,7 +1079,7 @@ func isGrokCLIProxyTarget(rawURL string) bool {
 	return err == nil && strings.EqualFold(parsed.Hostname(), "cli-chat-proxy.grok.com")
 }
 
-func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, contentType string) ([]byte, string, error) {
+func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, contentType string, info GrokMediaRequestInfo) ([]byte, string, error) {
 	if endpoint != GrokMediaEndpointImagesEdits {
 		return body, contentType, nil
 	}
@@ -1021,7 +1092,6 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 		return body, contentType, nil
 	}
 
-	info := ParseGrokMediaRequest(contentType, body)
 	payload := make(map[string]any)
 	if info.Model != "" {
 		payload["model"] = info.Model
@@ -1085,10 +1155,6 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 }
 
 func normalizeGrokMediaJSONImageRefs(body []byte) ([]byte, error) {
-	info := ParseGrokMediaRequest("application/json", body)
-	if len(info.InputImageURLs) > grokMediaMaxEditSourceImages {
-		return nil, fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
-	}
 	out := body
 	var err error
 	for _, field := range []string{"image", "images", "mask"} {
@@ -1131,7 +1197,7 @@ func rewriteGrokMediaJSONImageField(body []byte, path string) ([]byte, error) {
 	return out, nil
 }
 
-func normalizeGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, contentType string) ([]byte, string, error) {
+func normalizeGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, contentType string, info GrokMediaRequestInfo) ([]byte, string, error) {
 	if !endpoint.RequiresRequestBody() || !gjson.ValidBytes(body) {
 		return body, contentType, nil
 	}
@@ -1147,7 +1213,6 @@ func normalizeGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, cont
 	if err != nil {
 		return nil, "", err
 	}
-	info := ParseGrokMediaRequest(contentType, body)
 	upstreamModel := NormalizeGrokMediaModelForEndpoint(endpoint, info.Model, info.HasInputImage())
 	if upstreamModel == "" || upstreamModel == info.Model {
 		return body, contentType, nil

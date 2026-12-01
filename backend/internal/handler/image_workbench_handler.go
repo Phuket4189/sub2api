@@ -100,7 +100,24 @@ func (h *ImageWorkbenchHandler) Generations(c *gin.Context) {
 	h.images(c, "/v1/images/generations")
 }
 
+const (
+	workbenchEditMultipartLimit = 52 << 20 // Images plus multipart fields and boundaries.
+	workbenchEditJSONLimit      = 72 << 20 // Base64-encoded images plus the JSON envelope.
+)
+
 func (h *ImageWorkbenchHandler) Edits(c *gin.Context) {
+	limit := int64(workbenchEditJSONLimit)
+	if isMultipartImagesContentType(c.GetHeader("Content-Type")) {
+		limit = workbenchEditMultipartLimit
+	}
+	if c.Request.ContentLength > limit {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": gin.H{
+			"type": "invalid_request_error", "message": buildBodyTooLargeMessage(limit),
+		}})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	h.images(c, "/v1/images/edits")
 }
 
