@@ -102,7 +102,7 @@ func TestUserRequestTestForwardSendAndReplay(t *testing.T) {
 	require.Empty(t, data.Get("parsed_categories").Array())
 	require.Equal(t, id, data.Get("record_id").Str)
 	p = <-packets
-	require.JSONEq(t, `{"model":"new-model","messages":[{"role":"user","content":"first prompt"}],"temperature":0}`, p.body)
+	require.JSONEq(t, `{"model":"new-model","stream":false,"messages":[{"role":"user","content":"first prompt"}],"temperature":0}`, p.body)
 	w = client.call(t, "POST", "/send", `{"payload":{"messages":[{"role":"user","content":"second prompt"}]},"target_mode":"guardrail_openai"}`, 200)
 	require.Equal(t, "second prompt", gjson.Get(w.Body.String(), "data.sent_payload.messages.0.content").Str)
 	<-packets

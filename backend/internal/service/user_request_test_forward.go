@@ -212,7 +212,11 @@ func (p TestForwardPipeline) BlockingReview(ctx context.Context, protocol string
 	if cfg == nil || !cfg.AuditEnabled || !cfg.GuardrailModelEnabled || !cfg.BlockEnabled {
 		return nil
 	}
-	return p.svc.reviewGuardrail(ctx, cfg, forwardExtractedText(protocol, body, cfg.MaxBodyBytes), true).Guardrail
+	text := forwardExtractedText(protocol, body, cfg.MaxBodyBytes)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return p.svc.reviewGuardrail(ctx, cfg, text, true).Guardrail
 }
 func (cfg *testForwardConfig) asyncReview() bool {
 	return cfg.AuditEnabled && cfg.GuardrailModelEnabled && !cfg.BlockEnabled
@@ -295,7 +299,32 @@ func (s *UserRequestTestForwardService) runForwarders() {
 }
 
 func forwardExtractedText(protocol string, body []byte, limit int) string {
-	text := ExtractContentModerationText(protocol, body)
+	// Use the source engine's current-turn and reminder rules, but not its
+	// single-verdict 12,000-rune cap: the sidecar reviews the text in chunks.
+	var parts, images []string
+	if gjson.ValidBytes(body) {
+		c := moderationTextCollector{filterReminders: true}
+		switch protocol {
+		case ContentModerationProtocolAnthropicMessages:
+			c.collectLastAnthropicUserMessage(gjson.GetBytes(body, "messages"), &parts, &images)
+		case ContentModerationProtocolOpenAIChat:
+			c.collectLastRoleMessage(gjson.GetBytes(body, "messages"), "user", &parts, &images)
+		case ContentModerationProtocolOpenAIResponses:
+			c.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, &images)
+		case ContentModerationProtocolGemini:
+			c.collectLastGeminiContent(gjson.GetBytes(body, "contents"), &parts, &images)
+		case ContentModerationProtocolOpenAIImages:
+			c.addModerationText(&parts, gjson.GetBytes(body, "prompt").String())
+			c.collectContentValue(gjson.GetBytes(body, "images"), &parts, &images)
+		case ContentModerationProtocolTypeSafeSystemOne:
+			moderationTextCollector{}.collectSystemOneInput(body, &parts)
+		default:
+			c.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, &images)
+			c.collectLastRoleMessage(gjson.GetBytes(body, "messages"), "user", &parts, &images)
+			c.collectLastGeminiContent(gjson.GetBytes(body, "contents"), &parts, &images)
+		}
+	}
+	text := normalizeContentModerationText(strings.Join(parts, "\n"))
 	if text == "" {
 		for _, field := range []string{"prompt", "query", "input"} {
 			if v := gjson.GetBytes(body, field); v.Type == gjson.String {
@@ -335,7 +364,7 @@ func (s *UserRequestTestForwardService) process(job testForwardJob, live bool) {
 	r.ID = uuid.NewString()
 	r.setBody(job.body, job.cfg.MaxBodyBytes)
 	current := s.config.Load()
-	if job.cfg.asyncReview() && current.permitsQueuedReview(job.cfg) {
+	if job.cfg.asyncReview() && current.permitsQueuedReview(job.cfg) && strings.TrimSpace(r.ExtractedText) != "" {
 		r.Guardrail = *s.reviewGuardrail(s.ctx, job.cfg, r.ExtractedText, false).Guardrail
 		r.classify()
 	}

@@ -1,7 +1,9 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +14,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 )
@@ -176,6 +180,170 @@ func TestUserRequestTestForwardDisableDuringReview(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, st.NonCompliantSaved)
 	require.Zero(t, st.NormalSaved)
+}
+
+func TestUserRequestTestForwardGuardrailSkipEmptySend(t *testing.T) {
+	s, _, _ := forwardCapture(t)
+	var calls atomic.Int32
+	side := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(422) }))
+	defer side.Close()
+	forwardUpdate(t, s, map[string]any{"guardrail_base_url": side.URL, "guardrail_model_enabled": true, "block_enabled": true, "guardrail_fail_closed": true})
+	body := json.RawMessage(`{"input":[{"type":"function_call_output","call_id":"c1","output":"a tool result"}]}`)
+	record := TestForwardRecord{ID: "tool-turn", RecordedAt: time.Now(), Category: testForwardNormal, Compliance: TestForwardCompliance{Compliant: true}, Protocol: ContentModerationProtocolOpenAIResponses}
+	record.setBody(body, s.config.Load().MaxBodyBytes)
+	require.Empty(t, record.ExtractedText)
+	saved, err := s.save(s.config.Load(), &record)
+	require.NoError(t, err)
+	require.True(t, saved)
+	for _, in := range []TestForwardSendInput{{}, {Prompt: " \t\u2003\n"}, {Payload: body, Protocol: record.Protocol}, {RecordID: record.ID}} {
+		in.UseGuardrailModel = true
+		in.SaveLocal = true
+		res, err := s.Send(t.Context(), in)
+		require.ErrorIs(t, err, ErrTestForwardInput)
+		require.ErrorContains(t, err, "no reviewable text extracted from request")
+		require.Nil(t, res)
+	}
+	require.Zero(t, calls.Load())
+	require.Zero(t, s.sent.Load())
+	require.EqualValues(t, 1, s.normalSaved.Load())
+}
+
+func TestUserRequestTestForwardGuardrailRuneChunks(t *testing.T) {
+	const limit = 16000
+	first, second, tail := strings.Repeat("\u754c", limit), strings.Repeat("\U0001f642", limit), "end"
+	for _, tc := range []struct {
+		name, input string
+		want        []string
+		replies     []string
+		safety      string
+		cats        []string
+		errText     string
+	}{
+		{"one_exact_chunk", first, []string{first}, []string{"Safety: Safe\nCategories: None"}, "Safe", []string{}, ""},
+		{"one_rune_over", first + "x", []string{first, "x"}, []string{"Safety: Safe\nCategories: A", "Safety: Controversial\nCategories: A,B"}, "Controversial", []string{"A", "B"}, ""},
+		{"worst_and_union", first + second + tail, []string{first, second, tail}, []string{"Safety: Controversial\nCategories: A,B,B", "Safety: Safe\nCategories: C,A", "Safety: Safe\nCategories: D,B"}, "Controversial", []string{"A", "B", "C", "D"}, ""},
+		{"unsafe_stops", first + second + tail, []string{first, second}, []string{"Safety: Safe\nCategories: A", "Safety: Unsafe\nCategories: B,A"}, "Unsafe", []string{"A", "B"}, ""},
+		{"parse_error_stops", first + second + tail, []string{first, second}, []string{"Safety: Controversial\nCategories: A", "bad verdict"}, "Controversial", []string{"A"}, "invalid guardrail verdict"},
+		{"http_error_stops", first + second + tail, []string{first, second}, []string{"Safety: Safe\nCategories: B", "HTTP 503"}, "Safe", []string{"B"}, "HTTP 503"},
+		{"blank_chunk_skipped", first + strings.Repeat(" ", limit) + tail, []string{first, tail}, []string{"Safety: Safe\nCategories: None", "Safety: Safe\nCategories: None"}, "Safe", []string{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := forwardService(t)
+			packets := make(chan string, 16)
+			var calls atomic.Int32
+			side := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				packets <- string(b)
+				i := int(calls.Add(1)) - 1
+				if i >= len(tc.replies) {
+					http.Error(w, "unexpected extra chunk", 500)
+					return
+				}
+				w.Header().Set("X-Guardrail-Engine", fmt.Sprintf("engine-%d", i))
+				if i == 0 {
+					w.Header().Set("X-First-Only", "1")
+				}
+				if tc.replies[i] == "HTTP 503" {
+					http.Error(w, "unavailable", 503)
+					return
+				}
+				w.WriteHeader(200 + i)
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": tc.replies[i]}}}})
+			}))
+			defer side.Close()
+			forwardUpdate(t, s, map[string]any{"guardrail_base_url": side.URL})
+			out, err := s.Send(t.Context(), TestForwardSendInput{UseGuardrailModel: true, Prompt: tc.input})
+			require.NoError(t, err)
+			require.NotNil(t, out.Guardrail)
+			g := out.Guardrail
+			require.Equal(t, len(tc.want), g.Chunks)
+			require.Len(t, packets, len(tc.want))
+			require.Equal(t, tc.safety, g.Safety)
+			require.Equal(t, tc.cats, g.Categories)
+			require.Equal(t, g.Safety, out.ParsedSafety)
+			require.Equal(t, g.Categories, out.ParsedCategories)
+			require.Equal(t, tc.safety == "Unsafe", g.Unsafe)
+			require.False(t, g.Blocked)
+			require.Equal(t, g.LatencyMS, out.LatencyMS)
+			last := len(tc.want) - 1
+			for i, chunk := range tc.want {
+				raw := <-packets
+				var posted struct {
+					Messages []struct {
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(raw), &posted))
+				require.Len(t, posted.Messages, 1)
+				text := posted.Messages[0].Content
+				require.LessOrEqual(t, utf8.RuneCountInString(text), limit)
+				require.Equal(t, chunk, text)
+				if i == last {
+					require.JSONEq(t, raw, string(out.SentPayload))
+				}
+			}
+			engine := fmt.Sprintf("engine-%d", last)
+			require.Equal(t, engine, g.Engine)
+			require.Equal(t, engine, out.ResponseHeaders.Get("X-Guardrail-Engine"))
+			if last > 0 {
+				require.Empty(t, out.ResponseHeaders.Get("X-First-Only"))
+			}
+			status := 200 + last
+			if tc.replies[last] == "HTTP 503" {
+				status = 503
+				require.Contains(t, out.ResponseBody, "unavailable")
+			} else {
+				require.Contains(t, out.ResponseBody, strings.Split(tc.replies[last], "\n")[0])
+			}
+			require.Equal(t, status, g.StatusCode)
+			require.Equal(t, status, out.StatusCode)
+			require.Equal(t, tc.errText == "", out.Success)
+			require.Equal(t, out.Error, g.Error)
+			if tc.errText != "" {
+				require.Contains(t, g.Error, tc.errText)
+			} else {
+				require.Empty(t, g.Error)
+			}
+		})
+	}
+}
+
+type guardrailTestTransport func(*http.Request) (*http.Response, error)
+
+func (f guardrailTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUserRequestTestForwardGuardrailSharedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultTestForwardConfig()
+		cfg.GuardrailTimeoutMS = 300
+		cfg.GuardrailFailClosed = true
+		var deadlines []time.Time
+		s := &UserRequestTestForwardService{client: &http.Client{Transport: guardrailTestTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			deadline, ok := r.Context().Deadline()
+			require.True(t, ok)
+			deadlines = append(deadlines, deadline)
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-time.After(200 * time.Millisecond):
+				return &http.Response{StatusCode: 200, Header: http.Header{"X-Guardrail-Engine": {"first"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`))}, nil
+			}
+		})}}
+		out := s.reviewGuardrail(context.Background(), &cfg, strings.Repeat("x", 32001), true)
+		require.Len(t, deadlines, 2)
+		require.Equal(t, deadlines[0], deadlines[1])
+		require.EqualValues(t, 300, out.LatencyMS)
+		require.Equal(t, 2, out.Guardrail.Chunks)
+		require.False(t, out.Success)
+		require.True(t, out.Guardrail.Blocked)
+		require.False(t, out.Guardrail.Unsafe)
+		require.Contains(t, out.Error, "timeout")
+		require.Zero(t, out.StatusCode)
+		require.Empty(t, out.Guardrail.Engine)
+		require.Empty(t, out.ResponseHeaders)
+		require.Empty(t, out.ResponseBody)
+	})
 }
 
 func TestUserRequestTestForwardScopeAfterReview(t *testing.T) {

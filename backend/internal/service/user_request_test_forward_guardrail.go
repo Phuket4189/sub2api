@@ -13,6 +13,7 @@ import (
 )
 
 type TestForwardGuardrail struct {
+	Chunks     int      `json:"chunks,omitempty"`
 	Attempted  bool     `json:"attempted"`
 	BaseURL    string   `json:"base_url"`
 	Model      string   `json:"model"`
@@ -147,6 +148,23 @@ func parseSidecarVerdict(body []byte) (string, []string, error) {
 	return safety, cats, nil
 }
 
+// The v4 sidecar limits each user message to 16,384 characters. Slice the
+// original string at rune boundaries; do not allocate a []rune for a long turn.
+const guardrailMaxChunkRunes = 16000
+
+func nextGuardrailChunk(text string) (chunk, rest string) {
+	if len(text) > guardrailMaxChunkRunes {
+		n := 0
+		for i := range text {
+			if n == guardrailMaxChunkRunes {
+				return text[:i], text[i:]
+			}
+			n++
+		}
+	}
+	return text, ""
+}
+
 // The same client and strict parser serve live review and the explicit admin
 // test. Only the synchronous gateway caller can mark the verdict as enforced.
 func (s *UserRequestTestForwardService) reviewGuardrail(ctx context.Context, cfg *testForwardConfig, text string, enforce bool) TestForwardSendResult {
@@ -154,21 +172,50 @@ func (s *UserRequestTestForwardService) reviewGuardrail(ctx context.Context, cfg
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.GuardrailTimeoutMS)*time.Millisecond)
 	defer cancel()
 	const path = "/v1/chat/completions"
-	verdict := &TestForwardGuardrail{Attempted: true, BaseURL: cfg.GuardrailBaseURL, Model: cfg.GuardrailModel, Categories: []string{}}
+	verdict := &TestForwardGuardrail{BaseURL: cfg.GuardrailBaseURL, Model: cfg.GuardrailModel, Categories: []string{}}
 	out := TestForwardSendResult{TestForwardOutcome: TestForwardOutcome{TargetURL: cfg.GuardrailBaseURL + path, TargetMode: testForwardGuardrail}, Guardrail: verdict, ResponseHeaders: http.Header{}}
-	// This payload contains only strings and an integer; json.Marshal cannot fail.
-	out.SentPayload, _ = guardrailPayload(cfg.GuardrailModel, text)
-	resp := s.guardrailRequest(ctx, cfg, http.MethodPost, path, out.SentPayload)
-	err := resp.err
-	if err == nil {
+	var resp guardrailHTTPResponse
+	var err error
+	chunk, rest := nextGuardrailChunk(text)
+	var seen map[string]bool
+	if rest != "" {
+		seen = make(map[string]bool)
+	}
+	for ; chunk != ""; chunk, rest = nextGuardrailChunk(rest) {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		verdict.Chunks++
+		out.SentPayload, _ = guardrailPayload(cfg.GuardrailModel, chunk)
+		resp = s.guardrailRequest(ctx, cfg, http.MethodPost, path, out.SentPayload)
+		if err = resp.err; err != nil {
+			break
+		}
+		var safety string
 		var categories []string
-		verdict.Safety, categories, err = parseSidecarVerdict(resp.body)
-		if err == nil {
-			for _, v := range categories {
-				verdict.Categories = append(verdict.Categories, redactGuardrail(v, cfg.GuardrailAPIKey))
+		safety, categories, err = parseSidecarVerdict(resp.body)
+		if err != nil {
+			break
+		}
+		// Unsafe ends the scan. A later Safe cannot downgrade Controversial.
+		if verdict.Safety == "" || safety != "Safe" {
+			verdict.Safety = safety
+		}
+		for _, v := range categories {
+			v = redactGuardrail(v, cfg.GuardrailAPIKey)
+			if seen != nil {
+				if seen[v] {
+					continue
+				}
+				seen[v] = true
 			}
+			verdict.Categories = append(verdict.Categories, v)
+		}
+		if safety == "Unsafe" {
+			break
 		}
 	}
+	verdict.Attempted = verdict.Chunks > 0
 	verdict.StatusCode = resp.status
 	verdict.Engine = redactGuardrail(resp.headers.Get("X-Guardrail-Engine"), cfg.GuardrailAPIKey)
 	verdict.LatencyMS = time.Since(start).Milliseconds()
@@ -202,7 +249,22 @@ type TestForwardProbeInput struct {
 	Model     *string `json:"guardrail_model"`
 	TimeoutMS *int    `json:"guardrail_timeout_ms"`
 }
+
+// Optional observations from v4 /readyz. An absent golden check differs from
+// an explicitly failed check, which must be reported even though it is false.
+type TestForwardProbeMetadata struct {
+	FormatVersion     int      `json:"format_version,omitempty"`
+	Backbone          string   `json:"backbone,omitempty"`
+	SelectedVariant   string   `json:"selected_variant,omitempty"`
+	OperatingPoint    string   `json:"operating_point,omitempty"`
+	BundleSHA256      string   `json:"bundle_sha256,omitempty"`
+	ORTSessions       int      `json:"ort_sessions,omitempty"`
+	ORTProviders      []string `json:"ort_providers,omitempty"`
+	GoldenCheckPassed *bool    `json:"golden_check_passed,omitempty"`
+}
+
 type TestForwardProbe struct {
+	TestForwardProbeMetadata
 	Success          bool     `json:"success"`
 	Ready            bool     `json:"ready"`
 	BaseURL          string   `json:"base_url"`
@@ -246,21 +308,41 @@ func (s *UserRequestTestForwardService) ProbeGuardrail(ctx context.Context, in T
 	out := &TestForwardProbe{BaseURL: cfg.GuardrailBaseURL, Model: cfg.GuardrailModel, Models: []string{}}
 	ready := s.guardrailRequest(ctx, &cfg, http.MethodGet, "/readyz", nil)
 	out.ReadyStatusCode = ready.status
-	out.Ready = ready.err == nil
 	var health struct {
-		Ready  *bool  `json:"ready"`
-		Engine string `json:"engine"`
+		TestForwardProbeMetadata
+		Ready      *bool  `json:"ready"`
+		Status     string `json:"status"`
+		Engine     string `json:"engine"`
+		EngineMode string `json:"engine_mode"`
 	}
-	_ = json.Unmarshal(ready.body, &health)
-	if health.Ready != nil && !*health.Ready && ready.err == nil {
-		out.Ready = false
-		ready.err = errors.New("guardrail is not ready")
+	_ = json.Unmarshal(ready.body, &health) // older sidecars can return a bare 2xx
+	if ready.err == nil {
+		switch {
+		case health.Ready != nil && !*health.Ready:
+			ready.err = errors.New("guardrail is not ready")
+		case health.Status != "" && !strings.EqualFold(strings.TrimSpace(health.Status), "ok"):
+			ready.err = errors.New("guardrail readiness status is not ok")
+		case health.GoldenCheckPassed != nil && !*health.GoldenCheckPassed:
+			ready.err = errors.New("guardrail golden check failed")
+		}
+	}
+	out.Ready = ready.err == nil
+	out.TestForwardProbeMetadata = health.TestForwardProbeMetadata
+	out.Backbone = redactGuardrail(out.Backbone, cfg.GuardrailAPIKey)
+	out.SelectedVariant = redactGuardrail(out.SelectedVariant, cfg.GuardrailAPIKey)
+	out.OperatingPoint = redactGuardrail(out.OperatingPoint, cfg.GuardrailAPIKey)
+	out.BundleSHA256 = redactGuardrail(out.BundleSHA256, cfg.GuardrailAPIKey)
+	for i, provider := range out.ORTProviders {
+		out.ORTProviders[i] = redactGuardrail(provider, cfg.GuardrailAPIKey)
 	}
 	models := s.guardrailRequest(ctx, &cfg, http.MethodGet, "/v1/models", nil)
 	out.ModelsStatusCode = models.status
 	engine := ready.headers.Get("X-Guardrail-Engine")
 	if engine == "" {
 		engine = health.Engine
+	}
+	if engine == "" {
+		engine = health.EngineMode
 	}
 	if engine == "" {
 		engine = models.headers.Get("X-Guardrail-Engine")

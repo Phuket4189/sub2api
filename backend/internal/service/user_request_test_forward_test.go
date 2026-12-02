@@ -260,7 +260,7 @@ func TestUserRequestTestForwardLiveModesAndFilters(t *testing.T) {
 				require.Equal(t, "test text", v.ExtractedText)
 				require.NotContains(t, string(p.body), `"forward"`)
 			} else {
-				require.JSONEq(t, `{"model":"scheme1-guardrail","temperature":0,"messages":[{"role":"user","content":"test text"}]}`, string(p.body))
+				require.JSONEq(t, `{"model":"scheme1-guardrail","stream":false,"temperature":0,"messages":[{"role":"user","content":"test text"}]}`, string(p.body))
 			}
 			page := forwardPage(t, s, TestForwardQuery{Category: "non_compliant"})
 			require.Len(t, page.Items, 2)
@@ -357,6 +357,85 @@ func TestUserRequestTestForwardFailureIsolation(t *testing.T) {
 	s.Observe(TestForwardRecord{}, nil)
 	require.Eventually(t, func() bool { return s.saveErrors.Load() == 1 }, 3*time.Second, time.Millisecond)
 	require.Equal(t, uint64(2), s.failed.Load())
+}
+
+func TestUserRequestTestForwardProbeReadinessV4(t *testing.T) {
+	const bundle = "df659842b1b3b76fa47e81d6a9583eb3fb163e93076d868c036fefaf22e075ea"
+	const key = "probe-credential"
+	const v4 = `{"status":"ok","engine_mode":"custom_mdeberta","model_id":"scheme1-guardrail","format_version":2,"backbone":"mmbert-small","selected_variant":"emb_int8_ext","operating_point":"recall_tuned_v3","bundle_sha256":"` + bundle + `","ort_providers":["CPUExecutionProvider"],"ort_sessions":1,"intra_op_threads":4,"golden_check_passed":true}`
+	for _, tc := range []struct {
+		name, health, header, engine string
+		ready                        bool
+	}{
+		{"v4_bundle", v4, "", "custom_mdeberta", true},
+		{"status_unavailable", `{"ready":true,"status":"unavailable","golden_check_passed":true}`, "", "models-engine", false},
+		{"golden_failed", `{"ready":true,"status":"ok","golden_check_passed":false}`, "", "models-engine", false},
+		{"legacy_not_ready", `{"ready":false,"status":"ok"}`, "", "models-engine", false},
+		{"legacy_engine", `{"ready":true,"engine":"v2"}`, "", "v2", true},
+		{"legacy_bare_2xx", "ok", "", "models-engine", true},
+		{"engine_before_mode", `{"status":" Ok ","engine":"v2","engine_mode":"fallback"}`, "", "v2", true},
+		{"header_before_engine", `{"engine":"v2","engine_mode":"fallback"}`, "header-engine", "header-engine", true},
+		{"redact", `{"engine_mode":"` + key + `","backbone":"` + key + `","selected_variant":"` + key + `","operating_point":"` + key + `","bundle_sha256":"` + key + `","ort_providers":["` + key + `"]}`, "", "[redacted]", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := forwardService(t)
+			requests := make(chan string, 2)
+			side := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.Method + " " + r.URL.Path
+				if r.Header.Get("Authorization") != "Bearer "+key {
+					w.WriteHeader(401)
+					return
+				}
+				switch r.URL.Path {
+				case "/readyz":
+					w.Header().Set("X-Guardrail-Engine", tc.header)
+					_, _ = io.WriteString(w, tc.health)
+				case "/v1/models":
+					w.Header().Set("X-Guardrail-Engine", "models-engine")
+					_, _ = io.WriteString(w, `{"data":[{"id":"scheme1-guardrail"}]}`)
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer side.Close()
+			out, err := s.ProbeGuardrail(t.Context(), TestForwardProbeInput{BaseURL: new(side.URL + "/v1/"), APIKey: new(key)})
+			require.NoError(t, err)
+			require.Len(t, requests, 2)
+			require.Equal(t, "GET /readyz", <-requests)
+			require.Equal(t, "GET /v1/models", <-requests)
+			require.Equal(t, tc.ready, out.Ready)
+			require.Equal(t, tc.ready, out.Success)
+			require.Equal(t, tc.ready, out.Error == "")
+			require.Equal(t, tc.engine, out.Engine)
+			require.Equal(t, 200, out.ReadyStatusCode)
+			require.Equal(t, 200, out.ModelsStatusCode)
+			require.True(t, out.ModelAvailable)
+			encoded, err := json.Marshal(out)
+			require.NoError(t, err)
+			require.NotContains(t, string(encoded), key)
+			switch tc.name {
+			case "v4_bundle":
+				require.Equal(t, 2, out.FormatVersion)
+				require.Equal(t, "mmbert-small", out.Backbone)
+				require.Equal(t, "emb_int8_ext", out.SelectedVariant)
+				require.Equal(t, "recall_tuned_v3", out.OperatingPoint)
+				require.Equal(t, bundle, out.BundleSHA256)
+				require.Equal(t, 1, out.ORTSessions)
+				require.Equal(t, []string{"CPUExecutionProvider"}, out.ORTProviders)
+				require.Equal(t, new(true), out.GoldenCheckPassed)
+			case "golden_failed":
+				require.Contains(t, string(encoded), `"golden_check_passed":false`)
+			case "legacy_engine", "legacy_bare_2xx":
+				for _, field := range []string{"format_version", "backbone", "selected_variant", "operating_point", "bundle_sha256", "ort_sessions", "ort_providers", "golden_check_passed"} {
+					require.NotContains(t, string(encoded), `"`+field+`"`)
+				}
+			case "redact":
+				for _, value := range []string{out.Backbone, out.SelectedVariant, out.OperatingPoint, out.BundleSHA256, out.ORTProviders[0]} {
+					require.Equal(t, "[redacted]", value)
+				}
+			}
+		})
+	}
 }
 
 func TestUserRequestTestForwardArchiveIsolation(t *testing.T) {

@@ -59,7 +59,7 @@ type TestForwardSendInput struct {
 }
 
 func guardrailPayload(model, text string) ([]byte, error) {
-	return json.Marshal(map[string]any{"model": model, "messages": []map[string]string{{"role": "user", "content": text}}, "temperature": 0})
+	return json.Marshal(map[string]any{"model": model, "stream": false, "messages": []map[string]string{{"role": "user", "content": text}}, "temperature": 0})
 }
 
 func parseTestForwardGuardrail(body string) (string, []string) {
@@ -177,6 +177,8 @@ func sameTestForwardOrigin(first, second string) bool {
 	return err == nil && strings.EqualFold(a.Host, b.Host) && a.Scheme == b.Scheme
 }
 
+var errNoReviewableText = invalidTestForward("no reviewable text extracted from request")
+
 func (s *UserRequestTestForwardService) Send(ctx context.Context, in TestForwardSendInput) (*TestForwardSendResult, error) {
 	base := s.config.Load()
 	if base == nil {
@@ -221,6 +223,9 @@ func (s *UserRequestTestForwardService) Send(ctx context.Context, in TestForward
 		record.Forward = nil
 	} else {
 		if (len(in.Payload) == 0) == (in.Prompt == "") {
+			if in.UseGuardrailModel && in.Prompt == "" {
+				return nil, errNoReviewableText
+			}
 			return nil, invalidTestForward("supply exactly one of payload or prompt")
 		}
 		record = TestForwardRecord{ID: uuid.NewString(), RecordedAt: time.Now(), Category: testForwardNormal, Stage: "test", Protocol: in.Protocol, Model: in.Model, Endpoint: in.Endpoint, Compliance: TestForwardCompliance{Compliant: true, DecisionKind: "allow", HTTPStatus: http.StatusOK}}
@@ -233,6 +238,9 @@ func (s *UserRequestTestForwardService) Send(ctx context.Context, in TestForward
 	record.classify()
 	var result TestForwardSendResult
 	if in.UseGuardrailModel {
+		if strings.TrimSpace(record.ExtractedText) == "" {
+			return nil, errNoReviewableText
+		}
 		s.sent.Add(1)
 		result = s.reviewGuardrail(ctx, &cfg, record.ExtractedText, false)
 		if result.Success {

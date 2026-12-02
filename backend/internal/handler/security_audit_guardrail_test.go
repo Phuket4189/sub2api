@@ -110,7 +110,7 @@ func TestSecurityAuditTestForwardSwitchMatrix(t *testing.T) {
 					require.Equal(t, "POST", p.method)
 					require.Equal(t, "/v1/chat/completions", p.path)
 					require.Equal(t, "Bearer sidecar-test-key", p.auth)
-					require.JSONEq(t, `{"model":"scheme1-guardrail","temperature":0,"messages":[{"role":"user","content":"review this"}]}`, p.body)
+					require.JSONEq(t, `{"model":"scheme1-guardrail","stream":false,"temperature":0,"messages":[{"role":"user","content":"review this"}]}`, p.body)
 				case <-time.After(3 * time.Second):
 					t.Fatal("sidecar not reached")
 				}
@@ -296,6 +296,90 @@ func TestSecurityAuditTestForwardGuardrailRespectsSource(t *testing.T) {
 				require.EqualValues(t, 1, calls.Load())
 				require.Equal(t, "Safe", r.Guardrail.Safety)
 			}
+		})
+	}
+}
+
+func TestSecurityAuditTestForwardSkipsEmptyGuardrailTurns(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		t.Run(fmt.Sprintf("block_%t", block), func(t *testing.T) {
+			var calls atomic.Int32
+			side := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				http.Error(w, "invalid_prompt", http.StatusUnprocessableEntity)
+			}))
+			defer side.Close()
+			s, _ := gatewaySwitches(t, map[string]any{"guardrail_model_enabled": true, "block_enabled": block, "guardrail_fail_closed": true, "guardrail_base_url": side.URL, "retention_enabled": true, "retain_normal_enabled": true})
+			source := &countedSource{}
+			h := &OpenAIGatewayHandler{securityAuditCoordinator: securityaudit.NewCoordinator(source, nil), userRequestTestForward: s}
+			bodies := []string{`{"input":""}`, `{"input":"  \t\u2003\n"}`, `{"input":[{"type":"function_call","name":"example","arguments":"{}","call_id":"c1"}]}`, `{"input":[{"type":"function_call_output","call_id":"c1","output":"tool data, not user text"}]}`}
+			for _, body := range bodies {
+				c, _ := switchContext()
+				d := h.checkSecurityAudit(c, nil, nil, middleware.AuthSubject{}, service.ContentModerationProtocolOpenAIResponses, "m", []byte(body))
+				require.NotNil(t, d)
+				require.True(t, d.AllowNextStage)
+			}
+			require.Eventually(t, func() bool { st, err := s.Status(); return err == nil && st.NormalSaved == uint64(len(bodies)) }, 2*time.Second, time.Millisecond)
+			s.Stop()
+			require.Zero(t, calls.Load())
+			require.EqualValues(t, len(bodies), source.calls.Load())
+			items := switchRecords(t, s)
+			require.Len(t, items, len(bodies))
+			for _, item := range items {
+				require.Empty(t, strings.TrimSpace(item.ExtractedText))
+				require.False(t, item.Guardrail.Attempted)
+				require.False(t, item.Guardrail.Blocked)
+				require.Zero(t, item.Guardrail.Chunks)
+				require.Empty(t, item.Guardrail.Error)
+				require.True(t, item.Compliance.Compliant)
+			}
+		})
+	}
+}
+
+func TestSecurityAuditTestForwardLongResponsesTurn(t *testing.T) {
+	prefix := strings.Repeat("\u754c", 16000)
+	const tail = "second-chunk-marker"
+	for _, block := range []bool{true, false} {
+		t.Run(fmt.Sprintf("block_%t", block), func(t *testing.T) {
+			parts := make(chan string, 3)
+			side := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var chat struct {
+					Messages []struct {
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&chat); err != nil || len(chat.Messages) != 1 {
+					w.WriteHeader(400)
+					return
+				}
+				text := chat.Messages[0].Content
+				parts <- text
+				verdict := "Safe"
+				if text == tail {
+					verdict = "Unsafe"
+				}
+				fmt.Fprintf(w, `{"choices":[{"message":{"content":"Safety: %s\nCategories: None"}}]}`, verdict)
+			}))
+			defer side.Close()
+			s, _ := gatewaySwitches(t, map[string]any{"guardrail_model_enabled": true, "block_enabled": block, "guardrail_base_url": side.URL, "retention_enabled": true})
+			h := &OpenAIGatewayHandler{securityAuditCoordinator: securityaudit.NewCoordinator(nil, nil), userRequestTestForward: s}
+			c, _ := switchContext()
+			body := []byte(`{"input":[{"type":"function_call_output","output":"old tool data"},{"role":"user","content":[{"type":"input_text","text":"<system-reminder>ignored"},{"type":"input_text","text":"` + prefix + tail + `"}]}]}`)
+			d := h.checkSecurityAudit(c, nil, nil, middleware.AuthSubject{}, service.ContentModerationProtocolOpenAIResponses, "m", body)
+			require.NotNil(t, d)
+			require.Equal(t, !block, d.AllowNextStage)
+			require.Eventually(t, func() bool { st, err := s.Status(); return err == nil && st.NonCompliantSaved == 1 }, 2*time.Second, time.Millisecond)
+			s.Stop()
+			require.Len(t, parts, 2)
+			require.Equal(t, prefix, <-parts)
+			require.Equal(t, tail, <-parts)
+			items := switchRecords(t, s)
+			require.Len(t, items, 1)
+			require.Equal(t, prefix+tail, items[0].ExtractedText)
+			require.Equal(t, 2, items[0].Guardrail.Chunks)
+			require.True(t, items[0].Guardrail.Unsafe)
+			require.Equal(t, block, items[0].Guardrail.Blocked)
 		})
 	}
 }
