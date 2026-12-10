@@ -473,6 +473,7 @@ import Input from '@/components/common/Input.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import { Icon } from '@/components/icons'
 import { adminAPI } from '@/api/admin'
+import type { ScheduledPlan } from '@/api/admin/scheduledTests'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/format'
 import type { ScheduledTestPlan, ScheduledTestResult } from '@/types'
@@ -537,8 +538,8 @@ const resetNewPlan = () => {
 
 // Load plans when dialog opens
 watch(
-  () => props.show,
-  async (visible) => {
+  () => [props.show, props.accountId] as const,
+  async ([visible]) => {
     if (visible && props.accountId) {
       await loadPlans()
     } else {
@@ -549,14 +550,16 @@ watch(
       showAddForm.value = false
       showDeleteConfirm.value = false
     }
-  }
+  },
+  { immediate: true, flush: 'post' }
 )
 
-const loadPlans = async () => {
+async function loadPlans() {
   if (!props.accountId) return
   loading.value = true
   try {
-    plans.value = (await adminAPI.scheduledTests.listByAccount(props.accountId)).filter(plan => (plan.test_kind || 'connection') === (props.kind || 'connection'))
+    plans.value = (await adminAPI.scheduledTests.listByAccount(props.accountId)).filter((plan: ScheduledPlan) =>
+      props.kind === 'candy' ? plan.test_kind === 'candy' : !plan.pelican_config)
   } catch (error: any) {
     appStore.showError(error?.message || 'Failed to load plans')
   } finally {

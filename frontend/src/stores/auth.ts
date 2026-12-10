@@ -5,6 +5,7 @@
 
 import { defineStore } from 'pinia'
 import { ref, computed, readonly } from 'vue'
+import { isAdminRole } from '@/utils/userRole'
 import { authAPI, isTotp2FARequired, passkeyAPI, type LoginResponse } from '@/api'
 import type {
   User,
@@ -93,7 +94,7 @@ export const useAuthStore = defineStore('auth', () => {
   })
 
   const isAdmin = computed(() => {
-    return user.value?.role === 'admin'
+    return isAdminRole(user.value?.role)
   })
 
   const isSimpleMode = computed(() => runMode.value === 'simple')

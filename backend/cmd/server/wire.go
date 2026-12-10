@@ -84,6 +84,7 @@ func providePluginHostInfo(buildInfo handler.BuildInfo) service.PluginHostInfo {
 }
 
 func provideCleanup(
+	handlers *handler.Handlers,
 	userRequestTestForward *service.UserRequestTestForwardService,
 	requestCaptures *requestcapture.Manager,
 	entClient *ent.Client,
@@ -156,6 +157,12 @@ func provideCleanup(
 
 		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
+			{"ProxyKernel", func() error {
+				if handlers != nil && handlers.Admin != nil && handlers.Admin.System != nil {
+					return handlers.Admin.System.Close()
+				}
+				return nil
+			}},
 			{"NativeModelTrace", func() error {
 				if nativeModelTrace != nil {
 					nativeModelTrace.Stop()

@@ -14,7 +14,7 @@
             {{ t('stepUp.title') }}
           </h3>
           <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
-            {{ t('stepUp.hint') }}
+            {{ verifier ? (locale === 'zh' ? '输入当前管理员本人验证器的六位验证码。' : 'Enter the six-digit code from your own administrator authenticator.') : t('stepUp.hint') }}
           </p>
         </div>
 
@@ -75,9 +75,10 @@ import type { StepUpController } from '@/composables/useStepUp'
 
 const props = defineProps<{
   controller: StepUpController
+  verifier?: (operatorCode: string) => Promise<void>
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const appStore = useAppStore()
 
 const verifying = ref(false)
@@ -109,13 +110,13 @@ watch(
 async function submit(otp: string) {
   verifying.value = true
   try {
-    await totpAPI.stepUp(otp)
+    await (props.verifier ?? totpAPI.stepUp)(otp)
     verifying.value = false
     resetInputs()
     props.controller.onVerified()
   } catch (err: any) {
     verifying.value = false
-    appStore.showError(err?.message || t('stepUp.verifyFailed'))
+    appStore.showError((!props.verifier && err?.message) || t('stepUp.verifyFailed'))
     resetInputs()
     nextTick(() => inputRefs.value[0]?.focus())
   }
@@ -131,6 +132,7 @@ function resetInputs() {
 
 function handleCancel() {
   if (verifying.value) return
+  resetInputs()
   props.controller.onCancel()
 }
 

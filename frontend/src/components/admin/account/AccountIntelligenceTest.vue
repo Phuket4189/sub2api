@@ -23,7 +23,7 @@
     <p v-if="failure" class="text-sm text-red-600 dark:text-red-400" role="alert">{{ failure }}</p>
     <p v-else-if="cancelled" class="text-sm text-gray-500" role="status">{{ t('admin.accounts.numericProbe.cancelled') }}</p>
     <div v-if="complete" class="space-y-2 border-t pt-3" aria-live="polite">
-      <p v-if="challenge === 'candy'" class="font-medium">{{ t(prefix + (reply.trim() === '21' ? 'correct' : 'incorrect')) }}</p>
+      <p v-if="challenge === 'candy'" class="font-medium">{{ t(prefix + (verdict || 'invalid')) }}</p>
       <template v-else>
         <img v-if="preview" :src="preview" :alt="t(prefix + 'preview')" class="max-h-96 w-full object-contain" />
         <p class="text-sm text-gray-500">{{ t(prefix + (preview ? 'previewHint' : 'noPreview')) }}</p>
@@ -40,9 +40,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Select from '@/components/common/Select.vue'
-import { apiClient, buildApiUrl } from '@/api/client'
-import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
-import type { Account, ClaudeModel, ScheduledTestResult } from '@/types'
+import { runIntelligentTest, intelligenceVerdict } from '@/api/admin/intelligentTests'
+import type { Account, ClaudeModel } from '@/types'
 import { intelligencePreview } from '@/utils/intelligencePreview'
 
 const props = defineProps<{ account: Account; models: ClaudeModel[]; loading: boolean; embedded?: boolean }>()
@@ -54,6 +53,7 @@ const challenge = ref<(typeof challenges)[number]>('candy')
 const modelOptions = computed(() => props.models.map(({ id, display_name }) => ({ value: id, label: display_name })))
 const model = ref('')
 const reply = ref('')
+const verdict = ref<'correct' | 'incorrect' | null>(null)
 const failure = ref('')
 const complete = ref(false)
 const cancelled = ref(false)
@@ -83,50 +83,11 @@ watch(() => props.models, (options) => {
 watch([() => props.account.id, model, challenge], () => {
   cancel()
   reply.value = ''
+  verdict.value = null
   failure.value = ''
   complete.value = false
   cancelled.value = false
 }, { flush: 'sync' })
-
-async function readResult(response: Response, signal: AbortSignal) {
-  if (!response.ok || !response.body) throw new Error(t('admin.accounts.numericProbe.httpError', { status: response.status }))
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  const invalid = () => new Error(t(prefix + 'invalid'))
-  let buffer = ''
-  let bytes = 0
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      signal.throwIfAborted()
-      bytes += value?.byteLength || 0
-      if (bytes > 2 * 1024 * 1024) throw invalid()
-      buffer += decoder.decode(value, { stream: !done })
-      const lines = buffer.split('\n')
-      buffer = done ? '' : lines.pop() || ''
-      for (const line of lines) {
-        if (!line.startsWith('data:')) continue
-        let event
-        try { event = JSON.parse(line.slice(5)) } catch { throw invalid() }
-        if (!event || typeof event.type !== 'string') throw invalid()
-        if (event.type === 'error' || (event.type === 'test_complete' && event.success !== true)) {
-          throw new Error(typeof event.error === 'string' ? event.error : t('admin.accounts.testFailed'))
-        }
-        if (event.type === 'content') {
-          if (typeof event.text !== 'string' || reply.value.length + event.text.length > 256 * 1024) throw invalid()
-          reply.value += event.text
-        }
-        if (event.type === 'test_complete') {
-          if (!reply.value.trim()) throw new Error(t('admin.accounts.numericProbe.incomplete'))
-          return
-        }
-      }
-      if (done) throw new Error(t('admin.accounts.numericProbe.incomplete'))
-    }
-  } finally {
-    await reader.cancel().catch(() => undefined)
-  }
-}
 
 async function run() {
   if (active || props.loading || !model.value) return
@@ -134,32 +95,26 @@ async function run() {
   active = controller
   running.value = true
   reply.value = ''
+  verdict.value = null
   failure.value = ''
   cancelled.value = false
   complete.value = false
   emit('running', true)
   try {
-    if (props.embedded && challenge.value === 'candy') {
-      const { data } = await apiClient.post<ScheduledTestResult>(`/admin/accounts/${props.account.id}/candy-runs`,
-        { model_id: model.value }, { signal:controller.signal, timeout:185000 })
-      if (active !== controller) return
-      reply.value = data.response_text
-      if (data.status !== 'success' && data.error_message !== 'answer_mismatch') throw new Error(data.error_message || t('admin.accounts.testFailed'))
-      complete.value = true
+    const record = await runIntelligentTest(props.account.id, challenge.value, model.value, controller.signal)
+    if (active !== controller) return
+    reply.value = record.result || ''
+    verdict.value = intelligenceVerdict(record)
+    if (record.status === 'cancelled') {
+      cancelled.value = true
       return
     }
-    const response = await fetch(buildApiUrl(`/admin/accounts/${props.account.id}/test`), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem('auth_token')}`,
-        'Content-Type': 'application/json', [ADMIN_UI_REQUEST_HEADER]: '1'
-      },
-      body: JSON.stringify({ mode: 'intelligence_test', challenge: challenge.value, model_id: model.value }),
-      signal: controller.signal
-    })
-    controller.signal.throwIfAborted()
-    await readResult(response, controller.signal)
-    if (active === controller) complete.value = true
+    if (record.error_message) throw new Error(record.error_message)
+    if (!reply.value.trim() || !['success', 'completed', 'suspected_degradation', 'failed'].includes(record.status)) {
+      throw new Error(t('admin.accounts.numericProbe.incomplete'))
+    }
+    if (challenge.value === 'candy' && !verdict.value) throw new Error(t(prefix + 'invalid'))
+    complete.value = true
   } catch (error) {
     if (active === controller) failure.value = error instanceof Error ? error.message : t('common.unknownError')
   } finally {

@@ -327,6 +327,20 @@ describe('useAuthStore', () => {
       expect(store.isAdmin).toBe(true)
     })
 
+    it.each([
+      ['super_admin', true],
+      ['observer', false],
+      ['unknown_role', false]
+    ] as const)('正确识别后端角色 %s', async (role, expected) => {
+      mockLogin.mockResolvedValue({ ...fakeAuthResponse, user: { ...fakeUser, role } })
+      const store = useAuthStore()
+
+      await store.login({ email: 'test@example.com', password: '123456' })
+
+      expect(store.isAdmin).toBe(expected)
+      expect(store.user?.role).toBe(role)
+    })
+
     it('普通用户返回 false', async () => {
       mockLogin.mockResolvedValue(fakeAuthResponse)
       const store = useAuthStore()

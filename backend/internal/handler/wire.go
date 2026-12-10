@@ -11,6 +11,7 @@ import (
 
 // ProvideAdminHandlers creates the AdminHandlers struct
 func ProvideAdminHandlers(
+	accountDesk *admin.AccountDeskHandler,
 	nativeTools *admin.NativeToolsHandler,
 	invoice *admin.InvoiceHandler,
 	userRequestTestForward *admin.UserRequestTestForwardHandler,
@@ -75,6 +76,7 @@ func ProvideAdminHandlers(
 	accountHandler.SetOpenCodeGoUsageService(opencodeGoUsage)
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
 	return &AdminHandlers{
+		AccountDesk: accountDesk,
 		NativeTools: nativeTools, Invoice: invoice,
 		UserRequestTestForward: userRequestTestForward,
 		RequestCapture:         requestCaptureHandler,
@@ -290,6 +292,7 @@ func ProvideHandlers(
 // ProviderSet is the Wire provider set for all handlers
 var ProviderSet = wire.NewSet(
 	NewGroupPriceOfferHandler,
+	admin.NewAccountDeskHandler,
 	NewGachaHandler,
 	admin.NewUserRequestTestForwardHandler,
 	admin.NewUserCleanupHandler,

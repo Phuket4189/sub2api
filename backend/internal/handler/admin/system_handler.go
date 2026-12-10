@@ -4,20 +4,24 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
+	"github.com/Wei-Shaw/sub2api/internal/proxykernel"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/setup"
 
 	"github.com/gin-gonic/gin"
 )
 
 // SystemHandler handles system-related operations
 type SystemHandler struct {
+	kernel    *proxykernel.Manager
 	updateSvc systemUpdateService
 	lockSvc   *service.SystemOperationLockService
 }
@@ -54,6 +58,7 @@ type systemUpdateService interface {
 // NewSystemHandler creates a new SystemHandler
 func NewSystemHandler(updateSvc systemUpdateService, lockSvc *service.SystemOperationLockService) *SystemHandler {
 	return &SystemHandler{
+		kernel:    proxykernel.NewManager(filepath.Join(setup.GetDataDir(), "proxy-kernel")),
 		updateSvc: updateSvc,
 		lockSvc:   lockSvc,
 	}

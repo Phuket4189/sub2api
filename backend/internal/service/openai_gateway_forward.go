@@ -1136,6 +1136,8 @@ func (s *OpenAIGatewayService) forwardGroupFallbackInner(ctx context.Context, c 
 	}
 
 	httpInvalidEncryptedContentRetryTried := false
+	ticket := s.beginPassiveTicket(c, account, startTime, false)
+	defer ticket.finish(ctx, c)
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
@@ -1168,6 +1170,7 @@ func (s *OpenAIGatewayService) forwardGroupFallbackInner(ctx context.Context, c 
 
 		// Send request
 		upstreamStart := time.Now()
+		ticket.outgoing(c, upstreamReq, body)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
@@ -1400,6 +1403,7 @@ func (s *OpenAIGatewayService) forwardGroupFallbackInner(ctx context.Context, c 
 			searchCount = nonStreamResult.searchCount
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		ticket.accept(c, resp)
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。

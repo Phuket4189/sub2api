@@ -1,3 +1,5 @@
+import deskOps from './deskOps'
+import { messages as cyberMessages } from '@/features/cyber-audit/messages'
 import adminAccessKeys from './adminAccessKeys'
 import mcp from './mcp'
 import landing from './landing'
@@ -9,6 +11,8 @@ import admin from './admin'
 import misc from './misc'
 
 export default {
+  deskOps,
+  cyberControls: cyberMessages.en,
   adminAccessKeys,
   mcp,
   ...landing,

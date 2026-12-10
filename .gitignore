@@ -26,6 +26,22 @@ coverage.html
 # 依赖（使用 go mod）
 vendor/
 
+# Required source snapshot for the standalone protocol worker image.
+# Keep only these build inputs; runtime state and bytecode remain ignored.
+!/deploy/accountdesk/platform-protocol/vendor/
+/deploy/accountdesk/platform-protocol/vendor/*
+!/deploy/accountdesk/platform-protocol/vendor/account_register/
+/deploy/accountdesk/platform-protocol/vendor/account_register/*
+!/deploy/accountdesk/platform-protocol/vendor/account_register/__init__.py
+!/deploy/accountdesk/platform-protocol/vendor/account_register/browser_fingerprints.py
+!/deploy/accountdesk/platform-protocol/vendor/account_register/sentinel_sdk.js
+!/deploy/accountdesk/platform-protocol/vendor/account_register/vm_runner.cjs
+!/deploy/accountdesk/platform-protocol/vendor/account_register/protocol/
+/deploy/accountdesk/platform-protocol/vendor/account_register/protocol/*
+!/deploy/accountdesk/platform-protocol/vendor/account_register/protocol/__init__.py
+!/deploy/accountdesk/platform-protocol/vendor/account_register/protocol/register_flow.py
+!/deploy/accountdesk/platform-protocol/vendor/account_register/protocol/sentinel_email.py
+
 # Go 编译缓存
 backend/.gocache/
 
@@ -35,6 +51,10 @@ backend/.gocache/
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/dist-account-desk/
+# Python bytecode and local execution artifacts
+__pycache__/
+*.py[cod]
 *.local
 *.tsbuildinfo
 vite.config.d.ts

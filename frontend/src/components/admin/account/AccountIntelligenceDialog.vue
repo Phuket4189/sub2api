@@ -78,11 +78,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, type ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getAvailableModels } from '@/api/admin/accounts'
-import { apiClient } from '@/api/client'
+import { listIntelligentHistory, intelligenceVerdict } from '@/api/admin/intelligentTests'
+import { listByAccount, listResults, isCandyPlan } from '@/api/admin/scheduledTests'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { Icon } from '@/components/icons'
 import { isIntelligenceTextModel } from '@/utils/accountIntelligence'
-import type { Account, ClaudeModel, ScheduledTestResult } from '@/types'
+import type { Account, ClaudeModel } from '@/types'
 import AccountIntelligenceTest from './AccountIntelligenceTest.vue'
 import AccountNumericProbe from './AccountNumericProbe.vue'
 import AccountStateDiagnostics from './AccountStateDiagnostics.vue'
@@ -107,14 +108,33 @@ const scheduleOpen = ref(false)
 const historyOpen = ref(false)
 const historyLoading = ref(false)
 const historyError = ref('')
-const history = ref<Array<ScheduledTestResult & {model_id:string;source:'manual'|'scheduled'}>>([])
+const history = ref<Array<{ id: string; model_id: string; source: 'manual' | 'scheduled'; status: string; response_text: string; error_message: string; finished_at: string }>>([])
+let historyRequest: AbortController | null = null
 async function showHistory() {
   historyOpen.value = true
   historyLoading.value = true
   historyError.value = ''
   try {
-    const {data}=await apiClient.get<typeof history.value>(`/admin/accounts/${props.account.id}/candy-runs`)
-    if (live) history.value=data
+    historyRequest?.abort()
+    const request = new AbortController()
+    historyRequest = request
+    const [manual, plans] = await Promise.all([
+      listIntelligentHistory(props.account.id, 'candy', request.signal),
+      listByAccount(props.account.id)
+    ])
+    const scheduled = await Promise.all(plans.filter(isCandyPlan).map(async plan =>
+      (await listResults(plan.id, 20)).map(row => ({ ...row, id: `scheduled-${row.id}`,
+        model_id: row.pelican_config?.model_id || plan.model_id, source: 'scheduled' as const,
+        error_message: row.error_message.startsWith('answer_mismatch') ? 'answer_mismatch' : row.error_message }))
+    ))
+    if (live && historyRequest === request && !request.signal.aborted) history.value = [
+      ...manual.map(row => ({ id: `manual-${row.id}`, model_id: row.model, source: 'manual' as const,
+        status: intelligenceVerdict(row) === 'correct' ? 'success' : 'failed',
+        response_text: row.result,
+        error_message: intelligenceVerdict(row) === 'incorrect' ? 'answer_mismatch' : row.error_message,
+        finished_at: row.finished_at || row.created_at })),
+      ...scheduled.flat()
+    ].sort((a, b) => Date.parse(b.finished_at) - Date.parse(a.finished_at)).slice(0, 100)
   } catch (e) {
     if(live) historyError.value=e instanceof Error ? e.message : t('common.unknownError')
   } finally {
@@ -167,11 +187,16 @@ async function compare() {
   await nextTick()
   if (generation !== current) return
   try {
-    await Promise.all(runs.value.map((run, i) => panels.get(i)?.runQuestion(challenge.value, run.model)))
+    // The server reuses an active account/type job. Wait before enqueueing the
+    // next sample, so repeats and different models are truly separate runs.
+    for (const [i, run] of runs.value.entries()) {
+      if (generation !== current) break
+      await panels.get(i)?.runQuestion(challenge.value, run.model)
+    }
   } finally {
     if (generation === current) questionRunning.value = false
   }
 }
 
-onBeforeUnmount(() => { live = false; cancel() })
+onBeforeUnmount(() => { live = false; historyRequest?.abort(); cancel() })
 </script>

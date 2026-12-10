@@ -64,9 +64,9 @@ describe('numeric fingerprint probe', () => {
     await vi.waitFor(() => expect(score).toHaveBeenCalledTimes(1))
     expect(fetch).toHaveBeenCalledTimes(3)
     for (const [i, [url, request]] of fetch.mock.calls.entries()) {
-      expect(url).toContain('/admin/accounts/117/test')
+      expect(url).toContain('/admin/accounts/117/numeric-probe')
       expect(JSON.parse(request.body as string)).toEqual({
-        mode: 'numeric_probe', model_id: 'gpt-5',
+        model_id: 'gpt-5',
         numeric_probe_count: challenges[i].expected_count, numeric_probe_variant: challenges[i].variant
       })
     }

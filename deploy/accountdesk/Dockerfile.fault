@@ -1,0 +1,10 @@
+# syntax=docker/dockerfile:1.7
+# Disposable CI rehearsal only. Same SQL and binary, deterministic readiness fault.
+ARG BASE
+FROM ${BASE}
+ARG ACCOUNT_DESK_RELEASE
+LABEL org.sub2api.accountdesk.release=$ACCOUNT_DESK_RELEASE
+USER root
+RUN printf '%s\n' '#!/bin/sh' 'if [ "${1:-}" = serve ]; then exec sleep 3600; fi' 'exec /usr/local/bin/accountdesk "$@"' >/usr/local/bin/desk-fault && chmod 0555 /usr/local/bin/desk-fault
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/desk-fault"]

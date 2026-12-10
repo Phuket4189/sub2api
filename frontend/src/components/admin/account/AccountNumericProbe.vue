@@ -90,11 +90,11 @@ watch([model, () => props.account.id], () => {
 }, { flush: 'sync' })
 
 async function sample(accountId: number, modelId: string, count: number, variant: number[], signal: AbortSignal) {
-  const response = await fetch(buildApiUrl(`/admin/accounts/${accountId}/test`), {
+  const response = await fetch(buildApiUrl(`/admin/accounts/${accountId}/numeric-probe`), {
     method: 'POST',
     headers: { Authorization: `Bearer ${localStorage.getItem('auth_token')}`,
       'Content-Type': 'application/json', [ADMIN_UI_REQUEST_HEADER]: '1' },
-    body: JSON.stringify({ mode: 'numeric_probe', model_id: modelId, numeric_probe_count: count, numeric_probe_variant: variant }),
+    body: JSON.stringify({ model_id: modelId, numeric_probe_count: count, numeric_probe_variant: variant }),
     signal
   })
   if (!response.ok || !response.body) throw new Error(t('admin.accounts.numericProbe.httpError', { status: response.status }))

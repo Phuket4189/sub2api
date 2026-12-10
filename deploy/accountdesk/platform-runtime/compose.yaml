@@ -1,0 +1,40 @@
+# Separate project: no ports, no core network, no database mounts.
+name: accountdesk-platform
+services:
+  platform-worker:
+    image: ${PLATFORM_WORKER_IMAGE}
+    init: true
+    user: pwuser
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp.json
+    mem_limit: 1024m
+    cpus: 0.75
+    pids_limit: 256
+    shm_size: 128m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+      - /home/pwuser:rw,nosuid,nodev,size=16m,uid=1000,gid=1000
+    environment:
+      PLATFORM_WORKER_TOKEN_FILE: /run/secrets/platform_worker_token
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+    secrets: [platform_worker_token]
+    networks:
+      control:
+        aliases: [platform-worker]
+      egress: {}
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: '2'}
+secrets:
+  platform_worker_token:
+    file: ${PLATFORM_WORKER_TOKEN_PATH:-/var/lib/accountdesk-release/secrets/platform-worker-token}
+networks:
+  control:
+    external: true
+    name: accountdesk-platform-control
+  egress: {}

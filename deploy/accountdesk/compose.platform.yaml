@@ -1,0 +1,21 @@
+# Activated only by $DESK_STATE/platform-worker.enabled containing 1.
+# The worker is a separate Compose project and has no core/data-network access.
+x-platform-env: &platform-env
+  ACCOUNTDESK_PLATFORM_WORKER_URL: http://platform-worker:8092
+  ACCOUNTDESK_PLATFORM_WORKER_TOKEN_FILE: /run/secrets/platform_worker_token
+  ACCOUNTDESK_PLATFORM_RECOVERY_DIR: /run/platform-recovery
+services:
+  desk-blue:
+    environment: *platform-env
+    secrets: [platform_worker_token]
+    networks: [platform_worker]
+    volumes: ['${DESK_STATE}/platform-recovery:/run/platform-recovery:rw']
+  desk-green:
+    environment: *platform-env
+    secrets: [platform_worker_token]
+    networks: [platform_worker]
+    volumes: ['${DESK_STATE}/platform-recovery:/run/platform-recovery:rw']
+secrets:
+  platform_worker_token: {file: '${DESK_STATE}/secrets/platform-worker-token'}
+networks:
+  platform_worker: {external: true, name: accountdesk-platform-control}

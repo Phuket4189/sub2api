@@ -549,6 +549,33 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/account-desk',
+    name: 'AdminAccountDesk',
+    component: () => import('@/views/admin/AccountDeskView.vue'),
+    meta: {
+      requiresAuth: true, requiresAdmin: true,
+      title: 'Account Desk', titleKey: 'nav.accountDesk'
+    }
+  },
+  {
+    path: '/admin/account-desk/settings',
+    name: 'AdminAccountDeskSettings',
+    component: () => import('@/views/admin/AccountDeskSettingsView.vue'),
+    meta: {
+      requiresAuth: true, requiresAdmin: true,
+      title: 'Account operations settings', titleKey: 'nav.accountDeskSettings'
+    }
+  },
+  {
+    path: '/admin/cyber',
+    name: 'AdminCyberAudit',
+    component: () => import('@/views/admin/CyberAuditView.vue'),
+    meta: {
+      requiresAuth: true, requiresAdmin: true,
+      title: 'Cyber Audit', titleKey: 'nav.cyberAudit'
+    }
+  },
+  {
     path: '/admin/plugins',
     name: 'AdminPlugins',
     component: () => import('@/views/admin/PluginsView.vue'),

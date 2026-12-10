@@ -1012,6 +1012,8 @@ var ProviderSet = wire.NewSet(
 	NewModelPricingResolverWithGlobal,
 	NewModelPlazaService,
 	NewContentModerationService,
+	NewEntAccountDeskStore,
+	NewAccountDeskService,
 	NewUserRequestTestForwardService,
 	wire.Bind(new(SecurityPolicyModelReviewer), new(*ContentModerationService)),
 	NewSecurityPolicyService,

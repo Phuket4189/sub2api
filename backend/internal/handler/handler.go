@@ -7,6 +7,7 @@ import (
 
 // AdminHandlers contains all admin-related HTTP handlers
 type AdminHandlers struct {
+	AccountDesk            *admin.AccountDeskHandler
 	NativeTools            *admin.NativeToolsHandler
 	Invoice                *admin.InvoiceHandler
 	UserRequestTestForward *admin.UserRequestTestForwardHandler

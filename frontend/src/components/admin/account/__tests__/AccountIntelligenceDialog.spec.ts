@@ -3,7 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Account } from '@/types'
 import AccountIntelligenceDialog from '../AccountIntelligenceDialog.vue'
 
-const { post } = vi.hoisted(() => ({ post: vi.fn() }))
+const { post, run } = vi.hoisted(() => ({ post: vi.fn(), run: vi.fn() }))
+vi.mock('@/api/admin/intelligentTests', () => ({
+  runIntelligentTest: run,
+  intelligenceVerdict: (record: { evaluation?: { answer_verdict?: string } }) => {
+    const value = record.evaluation?.answer_verdict
+    return value === 'correct' || value === 'incorrect' ? value : null
+  },
+  listIntelligentHistory: vi.fn().mockResolvedValue([])
+}))
 vi.mock('@/api/admin/accounts', () => ({ default: {}, getAvailableModels: async () => [
   { id: 'text-a', display_name: 'A' }, { id: 'text-b', display_name: 'B' }, { id: 'image-model', display_name: 'Image' }
 ] }))
@@ -15,12 +23,13 @@ const panel = () => mount(AccountIntelligenceDialog, {
   global: { stubs: { BaseDialog: { template: '<div><slot/><slot name="footer"/></div>' }, Icon: true } }
 })
 
-afterEach(() => { vi.unstubAllGlobals(); post.mockReset() })
+afterEach(() => { vi.unstubAllGlobals(); post.mockReset(); run.mockReset() })
 describe('standalone account intelligence dialog', () => {
-  it('runs selected text models in parallel and keeps their answers separate', async () => {
-    post.mockImplementation(async (_url:string, { model_id }: {model_id:string}) => ({data:{
-      status:model_id === 'text-a' ? 'success':'failed', response_text:model_id === 'text-a' ? '21' : '20',error_message:model_id === 'text-a' ? '' : 'answer_mismatch'
-    }}))
+  it('runs selected text models as independent sequential samples', async () => {
+    run.mockImplementation(async (_id: number, _kind: string, model: string) => ({
+      status: 'completed', result: model === 'text-a' ? '21' : '20', error_message: '',
+      evaluation: { answer_verdict: model === 'text-a' ? 'correct' : 'incorrect' }
+    }))
     const view = panel()
     await flushPromises()
     expect(view.findAll('input[type=checkbox]')).toHaveLength(2)
@@ -28,8 +37,8 @@ describe('standalone account intelligence dialog', () => {
     await view.get('input[type=number]').setValue('2')
     await view.findAll('button').find(b => b.text().endsWith('.run'))!.trigger('click')
     await flushPromises()
-    expect(post).toHaveBeenCalledTimes(4)
-    expect(post.mock.calls.map(c=>c[0])).toEqual(Array(4).fill('/admin/accounts/39/candy-runs'))
+    expect(run).toHaveBeenCalledTimes(4)
+    expect(run.mock.calls.map(c => c.slice(0, 3))).toEqual(['text-a', 'text-a', 'text-b', 'text-b'].map(model => [39, 'candy', model]))
     expect(view.findAll('article').map(article => article.get('pre').text())).toEqual(['21','21','20','20'])
   })
   it('sends only the selected model for a manual state check and presents both steps', async () => {

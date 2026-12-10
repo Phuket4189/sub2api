@@ -1,0 +1,96 @@
+name: accountdesk-release
+x-service: &service
+  labels: {io.sub2api.accountdesk.instance: '${DESK_INSTANCE}'}
+  restart: unless-stopped
+  cap_drop: [ALL]
+  read_only: true
+  security_opt: ['no-new-privileges:true']
+  logging: {driver: json-file, options: {max-size: 5m, max-file: '3'}}
+x-slot: &slot
+  <<: *service
+  user: '65532:65532'
+  command: [serve]
+  mem_limit: 192m
+  cpus: 0.5
+  pids_limit: 64
+  tmpfs: ['/tmp:rw,noexec,nosuid,size=8m']
+  environment: &desk-env
+    ACCOUNTDESK_DSN_FILE: /run/secrets/desk_dsn
+    ACCOUNTDESK_ENCRYPTION_KEY_FILE: /run/secrets/desk_key
+    ACCOUNTDESK_CORE_URL: http://sub2api:8080
+    ACCOUNTDESK_LISTEN: 0.0.0.0:8091
+    ACCOUNTDESK_CONTAINER: '1'
+    ACCOUNTDESK_TRUSTED_PROXY: ${DESK_EDGE_IP}/32
+    GOMEMLIMIT: 144MiB
+    GOMAXPROCS: '1'
+  secrets: [desk_dsn, desk_key]
+  networks: [front, data, core_proxy]
+services:
+  accountdesk-db:
+    <<: *service
+    image: ${PG_IMAGE}
+    user: '70:70'
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 96
+    shm_size: 32m
+    environment:
+      POSTGRES_USER: desk_bootstrap
+      POSTGRES_DB: accountdesk
+      POSTGRES_PASSWORD_FILE: /run/secrets/bootstrap_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [bootstrap_password, app_password]
+    command: [postgres, -c, shared_buffers=32MB, -c, max_connections=32]
+    volumes:
+      - desk_pg:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/20-accountdesk.sh:ro
+    tmpfs: ['/tmp:rw,nosuid,size=16m', '/var/run/postgresql:rw,nosuid,uid=70,gid=70,size=2m']
+    networks: [data]
+    healthcheck:
+      test: [CMD-SHELL, 'PGPASSWORD="$$(cat /run/secrets/app_password)" psql -w -h 127.0.0.1 -U accountdesk -d accountdesk -Atqc "SELECT 1" >/dev/null']
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  desk-blue:
+    <<: *slot
+    image: ${DESK_BLUE_IMAGE}
+  desk-green:
+    <<: *slot
+    image: ${DESK_GREEN_IMAGE}
+  migrate:
+    <<: *slot
+    image: ${DESK_MIGRATE_IMAGE}
+    command: [migrate, /app/desk-schema.sql]
+    networks: [data]
+    restart: 'no'
+  edge:
+    <<: *service
+    image: ${EDGE_IMAGE}
+    entrypoint: [nginx]
+    command: [-c, /desk-source/edge.conf, -g, 'daemon off;']
+    user: '101:101'
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 32
+    tmpfs: ['/tmp:rw,nosuid,size=16m']
+    ports: ['127.0.0.1:${DESK_PORT}:8080']
+    volumes:
+      - ./:/desk-source:ro
+      - ${DESK_STATE}/route:/desk-route:ro
+      - ${DESK_STATE}/public:/desk-public:ro
+    networks:
+      front: {ipv4_address: '${DESK_EDGE_IP}'}
+secrets:
+  desk_dsn: {file: '${DESK_STATE}/secrets/dsn'}
+  desk_key: {file: '${DESK_STATE}/secrets/encryption-key'}
+  app_password: {file: '${DESK_STATE}/secrets/app-password'}
+  bootstrap_password: {file: '${DESK_STATE}/secrets/bootstrap-password'}
+volumes:
+  desk_pg:
+    labels: {io.sub2api.accountdesk.instance: '${DESK_INSTANCE}'}
+networks:
+  front:
+    ipam:
+      config: [{subnet: '${DESK_SUBNET}'}]
+  data: {internal: true}
+  core_proxy: {external: true, name: '${CORE_PROXY_NETWORK}'}

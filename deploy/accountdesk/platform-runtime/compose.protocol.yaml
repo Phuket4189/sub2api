@@ -1,0 +1,14 @@
+# Apply after compose.yaml when deploying the protocol worker image.
+# PLATFORM_WORKER_IMAGE must select the separately built protocol image.
+services:
+  platform-worker:
+    user: "65532:65532"
+    environment:
+      PROTOCOL_WORKER_TOKEN_FILE: /run/secrets/platform_worker_token
+      PROTOCOL_DEFAULT_PROXY_FILE: /run/secrets/platform_proxy
+    secrets:
+      - platform_worker_token
+      - platform_proxy
+secrets:
+  platform_proxy:
+    file: ${PLATFORM_PROXY_FILE:?Set the absolute path to the protected proxy credential file}
